@@ -1,0 +1,21 @@
+# DEMO PREVIEW ONLY: this free service uses an ephemeral filesystem.
+# Never enter real patient data. For persistent data, use the paid template
+# in render.persistent.example.yaml and complete a security review first.
+services:
+  - type: web
+    name: ida-research-edc-preview
+    runtime: docker
+    plan: free
+    branch: main
+    rootDir: ida-research-edc-website
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/status
+    autoDeploy: true
+    envVars:
+      - key: IDA_EDC_DATA_DIR
+        value: /tmp/ida-edc-data
+      - key: IDA_EDC_HTTPS_ONLY
+        value: "1"
+      - key: PYTHONUNBUFFERED
+        value: "1"

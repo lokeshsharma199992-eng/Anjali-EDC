@@ -1,0 +1,25 @@
+# PAID PERSISTENT PREVIEW TEMPLATE.
+# This configuration can incur charges. Do not deploy without confirming
+# the current plan and disk prices in the Render dashboard.
+services:
+  - type: web
+    name: ida-research-edc-persistent
+    runtime: docker
+    plan: starter
+    branch: ida-research-edc
+    rootDir: ida-research-edc-website
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/status
+    autoDeploy: true
+    disk:
+      name: ida-edc-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: IDA_EDC_DATA_DIR
+        value: /var/data
+      - key: IDA_EDC_HTTPS_ONLY
+        value: "1"
+      - key: PYTHONUNBUFFERED
+        value: "1"
