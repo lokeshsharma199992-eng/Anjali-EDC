@@ -3,7 +3,7 @@
 # in render.persistent.example.yaml and complete a security review first.
 services:
   - type: web
-    name: ida-research-edc-preview
+    name: anjali-ida-edc
     runtime: docker
     plan: free
     branch: main
