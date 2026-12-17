@@ -14,11 +14,12 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from docx import Document
-from .db import connect, init_db, ROOT
+from .db import connect, init_db, ROOT, INSTANCE
 from .security import password_hash, verify_password, token_hash, now_iso, expiry_iso, encrypt_text, decrypt_text, encrypt_bytes, decrypt_bytes
+from .storage import ensure_storage_bucket, upload_encrypted_document, download_encrypted_document
 
 APP_TITLE = "IDA Research EDC"
-DOCS_DIR = ROOT / "instance" / "documents"
+DOCS_DIR = Path(os.environ.get("IDA_EDC_DOCS_DIR", INSTANCE / "documents")).expanduser()
 DOCS_DIR.mkdir(parents=True, exist_ok=True)
 ROLES = ["Super Admin", "Principal Investigator", "Research Coordinator", "Data Entry Researcher", "Statistician", "Auditor"]
 ROLE_PERMS = {
@@ -128,7 +129,9 @@ async def security_headers(request:Request, call_next):
     return response
 
 @app.on_event("startup")
-def startup(): init_db()
+def startup():
+    init_db()
+    ensure_storage_bucket()
 
 @app.get("/sw.js")
 def service_worker():
@@ -898,7 +901,8 @@ async def upload_document(pid:int,request:Request,document_type:str="Other",file
     if not signatures.get(file.content_type,False): raise HTTPException(415,"Uploaded file content does not match the declared PDF/PNG/JPEG type")
     safe_name=Path((file.filename or "document").replace("\\","/")).name[:180].replace("\r","").replace("\n","")
     stored=secrets.token_hex(20)+".enc"
-    (DOCS_DIR/stored).write_bytes(encrypt_bytes(raw))
+    encrypted = encrypt_bytes(raw)
+    upload_encrypted_document(stored, encrypted, DOCS_DIR/stored)
     with connect() as con:
         cur=con.execute("INSERT INTO participant_documents(participant_id,document_type,original_name,stored_name,content_type,size_bytes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",(pid,document_type[:60],safe_name,stored,file.content_type,len(raw),user["id"],now_iso()))
     audit(user["id"],"DOCUMENT_UPLOADED","document",cur.lastrowid,{"participant_id":pid,"document_type":document_type,"size_bytes":len(raw)})
@@ -917,7 +921,7 @@ def download_document(docid:int,user=Depends(require_user)):
     with connect() as con: row=con.execute("SELECT * FROM participant_documents WHERE id=?",(docid,)).fetchone()
     if not row: raise HTTPException(404,"Document not found")
     ensure_access(user,row["participant_id"])
-    try: raw=decrypt_bytes((DOCS_DIR/row["stored_name"]).read_bytes())
+    try: raw=decrypt_bytes(download_encrypted_document(row["stored_name"], DOCS_DIR/row["stored_name"]))
     except Exception: raise HTTPException(500,"Document could not be decrypted; verify the installation key")
     audit(user["id"],"DOCUMENT_DOWNLOADED","document",docid)
     return StreamingResponse(io.BytesIO(raw),media_type=row["content_type"],headers={"Content-Disposition":f'attachment; filename="{row["original_name"].replace(chr(34), "")}"'})
