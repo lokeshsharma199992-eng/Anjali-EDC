@@ -13,7 +13,7 @@ The Supabase project URL and project reference are not passwords, but use the UR
 
 1. `DATABASE_URL`: Connect → Direct Connection → Session pooler → URI. Use port 5432 and replace the password placeholder locally. Percent-encode special characters in the password.
 2. `SUPABASE_URL`: Project Settings → API → Project URL.
-3. `SUPABASE_SERVICE_ROLE_KEY`: Project Settings → API Keys → legacy API keys → `service_role` (server-side secret only). Never use the anon/public key for this server operation.
+3. `SUPABASE_SERVICE_ROLE_KEY`: Project Settings → API Keys → Publishable and secret API keys → copy the `sb_secret_...` key for server-side use. Never use the publishable/anon key. The app sends new `sb_secret_` keys in the `apikey` header only. A legacy `service_role` JWT may also work if your project has one, but Supabase is deprecating legacy keys.
 
 ## C. Generate a stable encryption secret on Windows
 
