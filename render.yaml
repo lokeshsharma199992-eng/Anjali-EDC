@@ -1,11 +1,11 @@
-# DEMO PREVIEW ONLY: this free service uses an ephemeral filesystem.
-# Never enter real patient data. For persistent data, use the paid template
-# in render.persistent.example.yaml and complete a security review first.
+# Free app hosting with Supabase as the durable PostgreSQL and document store.
+# Configure the secret values in Render Environment before using the app.
 services:
   - type: web
-    name: anjali-ida-edc
+    name: anjali-ida-edc-supabase
     runtime: docker
     plan: free
+    region: singapore
     branch: main
     rootDir: ida-research-edc-website
     dockerfilePath: ./Dockerfile
@@ -13,8 +13,16 @@ services:
     healthCheckPath: /api/status
     autoDeploy: true
     envVars:
-      - key: IDA_EDC_DATA_DIR
-        value: /tmp/ida-edc-data
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: IDA_EDC_ENCRYPTION_SECRET
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: ida-edc-documents
       - key: IDA_EDC_HTTPS_ONLY
         value: "1"
       - key: PYTHONUNBUFFERED

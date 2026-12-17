@@ -3,10 +3,10 @@
 # the current plan and disk prices in the Render dashboard.
 services:
   - type: web
-    name: ida-research-edc-persistent
+    name: anjali-ida-edc-persistent
     runtime: docker
     plan: starter
-    branch: ida-research-edc
+    branch: main
     rootDir: ida-research-edc-website
     dockerfilePath: ./Dockerfile
     dockerContext: .
