@@ -25,31 +25,50 @@ def _headers() -> dict[str, str]:
 
 
 def ensure_storage_bucket() -> None:
-    """Create a private bucket on first startup, if it does not already exist."""
+    """Create a private bucket on first startup, if possible.
+
+    Storage setup is deliberately fail-soft: a temporary/permission/configuration
+    error in Storage must not take the whole EDC offline when PostgreSQL is healthy.
+    The response detail is logged without exposing request headers or secrets.
+    """
     if not storage_enabled():
         return
-    with httpx.Client(timeout=20) as client:
-        check = client.get(
-            f"{SUPABASE_URL}/storage/v1/bucket/{quote(SUPABASE_STORAGE_BUCKET, safe='')}",
-            headers=_headers(),
+    try:
+        with httpx.Client(timeout=20) as client:
+            check = client.get(
+                f"{SUPABASE_URL}/storage/v1/bucket/{quote(SUPABASE_STORAGE_BUCKET, safe='')}",
+                headers=_headers(),
+            )
+            if check.status_code == 200:
+                return
+            if check.status_code == 404:
+                created = client.post(
+                    f"{SUPABASE_URL}/storage/v1/bucket",
+                    headers={**_headers(), "Content-Type": "application/json"},
+                    json={
+                        "id": SUPABASE_STORAGE_BUCKET,
+                        "name": SUPABASE_STORAGE_BUCKET,
+                        "public": False,
+                        "file_size_limit": 10 * 1024 * 1024,
+                    },
+                )
+                if created.status_code not in (200, 201, 409):
+                    print(
+                        f"WARNING: Supabase Storage bucket creation failed "
+                        f"({created.status_code}): {created.text[:500]}",
+                        flush=True,
+                    )
+                return
+            print(
+                f"WARNING: Supabase Storage bucket check failed "
+                f"({check.status_code}): {check.text[:500]}",
+                flush=True,
+            )
+    except httpx.HTTPError as exc:
+        print(
+            f"WARNING: Supabase Storage initialization request failed: {type(exc).__name__}: {exc}",
+            flush=True,
         )
-        if check.status_code == 200:
-            return
-        if check.status_code != 404:
-            check.raise_for_status()
-        created = client.post(
-            f"{SUPABASE_URL}/storage/v1/bucket",
-            headers={**_headers(), "Content-Type": "application/json"},
-            json={
-                "id": SUPABASE_STORAGE_BUCKET,
-                "name": SUPABASE_STORAGE_BUCKET,
-                "public": False,
-                "file_size_limit": 10 * 1024 * 1024,
-            },
-        )
-        # A concurrent startup may create it between the GET and POST.
-        if created.status_code not in (200, 201, 409):
-            created.raise_for_status()
 
 
 def upload_encrypted_document(object_name: str, content: bytes, local_path) -> None:
