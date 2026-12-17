@@ -49,7 +49,7 @@ def ensure_storage_bucket() -> None:
                         "id": SUPABASE_STORAGE_BUCKET,
                         "name": SUPABASE_STORAGE_BUCKET,
                         "public": False,
-                        "file_size_limit": 10 * 1024 * 1024,
+                        "file_size_limit": 50 * 1024 * 1024,
                     },
                 )
                 if created.status_code not in (200, 201, 409):
