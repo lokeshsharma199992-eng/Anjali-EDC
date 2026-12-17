@@ -16,10 +16,12 @@ def storage_enabled() -> bool:
 def _headers() -> dict[str, str]:
     if not storage_enabled():
         raise RuntimeError("Supabase Storage is not configured")
-    return {
-        "apikey": SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
-    }
+    # New Supabase sb_secret_ keys are opaque API keys, not JWTs:
+    # send them in apikey only. Legacy service_role JWTs still accept Bearer.
+    headers = {"apikey": SUPABASE_SERVICE_ROLE_KEY}
+    if not SUPABASE_SERVICE_ROLE_KEY.startswith("sb_secret_"):
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"
+    return headers
 
 
 def ensure_storage_bucket() -> None:
