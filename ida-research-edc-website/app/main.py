@@ -400,7 +400,7 @@ def dashboard(user=Depends(require_user)):
         completed=con.execute("SELECT COUNT(*) n FROM assessments").fetchone()["n"]
         bysym=con.execute("SELECT symptom,COUNT(*) count FROM symptom_entries WHERE severity>0 GROUP BY symptom ORDER BY count DESC").fetchall()
         trim=con.execute("SELECT trimester,COUNT(*) count FROM participants WHERE withdrawn=0 GROUP BY trimester").fetchall()
-        recent=con.execute("SELECT a.*,u.full_name,p.study_id FROM audit_log a LEFT JOIN users u ON u.id=a.user_id LEFT JOIN participants p ON p.id=CAST(a.entity_id AS INTEGER) ORDER BY a.id DESC LIMIT 8").fetchall()
+        recent=con.execute("SELECT a.*,u.full_name,p.study_id FROM audit_log a LEFT JOIN users u ON u.id=a.user_id LEFT JOIN participants p ON CAST(p.id AS TEXT)=a.entity_id ORDER BY a.id DESC LIMIT 8").fetchall()
     with connect() as con:
         target_row=con.execute("SELECT value FROM app_settings WHERE key='sample_size_target'").fetchone()
     target=int(target_row["value"]) if target_row and str(target_row["value"]).isdigit() and int(target_row["value"])>0 else 96
