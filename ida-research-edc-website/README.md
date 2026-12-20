@@ -37,6 +37,8 @@ Open `http://127.0.0.1:8000` and complete the first-run Super Admin setup.
 - Backend-enforced roles: Super Admin, Principal Investigator, Research Coordinator, Data Entry Researcher, Statistician and Auditor.
 - User creation, role changes, account activation/deactivation, password reset by Super Admin, and self-service password change.
 - Participant registration with sequential study IDs, screening status and consent status validation.
+- Edit active participant records directly from the Participants list or record header; the form pre-fills existing CRF values and records a correction reason. Only roles with write access can edit.
+- Super Admin and Principal Investigator can remove erroneous entries from active lists, analytics and research exports, with confirmation and a required reason. Removed records and linked documents are retained in the database and can be restored from Removed participants. This is separate from protocol withdrawal; no permanent deletion is performed.
 - Annexure C CRF sections: demographics/vitals, admission date, weight/BMI, obstetric GPA, gestational age, baseline Hb, ferritin/TIBC, oral iron details, initiation date, concomitant medicines, and Annexure C DRP presence checklist.
 - Visit / follow-up records; laboratory and medication details.
 - Daily symptom diary for the seven protocol symptoms (0–3 severity).
@@ -83,6 +85,7 @@ The Analytics page currently provides database-derived descriptive summaries. In
 
 ```bash
 python -m py_compile app/*.py
+python -m unittest discover -s tests -v
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
