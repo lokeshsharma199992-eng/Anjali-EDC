@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS participants (
  screening_status TEXT NOT NULL DEFAULT 'Pending', consent_status TEXT NOT NULL DEFAULT 'Pending',
  hospital_code_enc TEXT, demographics_json TEXT NOT NULL DEFAULT '{}',
  obstetric_json TEXT NOT NULL DEFAULT '{}', clinical_json TEXT NOT NULL DEFAULT '{}',
- withdrawn INTEGER NOT NULL DEFAULT 0, created_by INTEGER REFERENCES users(id),
+ withdrawn INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, created_by INTEGER REFERENCES users(id),
  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS visits (
@@ -105,6 +105,10 @@ class _PgCursor:
     def __init__(self, cursor: Any, lastrowid: int | None = None):
         self._cursor = cursor
         self.lastrowid = lastrowid
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
 
     def fetchone(self):
         return self._cursor.fetchone()
@@ -189,6 +193,10 @@ def init_db():
         with connect() as con:
             for statement in _postgres_schema():
                 con.execute(statement)
+            con.execute("ALTER TABLE participants ADD COLUMN IF NOT EXISTS archived BIGINT NOT NULL DEFAULT 0")
     else:
         with connect() as con:
             con.executescript(SCHEMA)
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(participants)").fetchall()}
+            if "archived" not in columns:
+                con.execute("ALTER TABLE participants ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")

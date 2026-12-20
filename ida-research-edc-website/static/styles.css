@@ -13,3 +13,5 @@
 @media(max-width:390px){.top-actions{gap:3px}.top-actions .icon-btn{width:29px}.crumb{max-width:150px;white-space:nowrap;overflow:hidden}.metric strong{font-size:18px}.form-grid,.form-grid.cols3{grid-template-columns:1fr}.page-actions{max-width:48%}.page-head h1{font-size:18px}}
 
 .field input[type=checkbox]{width:14px;min-width:14px;vertical-align:middle;accent-color:var(--teal)}.field label:has(input[type=checkbox]){display:block;color:var(--text);font-weight:500;letter-spacing:0;font-size:9px;line-height:1.5}.field label:has(input[type=checkbox]) input{margin-right:5px}.legend-list a{font-size:10px}.legend-list div{display:flex;gap:8px;justify-content:space-between}.legend-list b{max-width:60%;text-align:right;overflow-wrap:anywhere}
+
+.record-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;min-width:160px}

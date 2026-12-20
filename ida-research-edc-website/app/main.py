@@ -23,8 +23,8 @@ DOCS_DIR = Path(os.environ.get("IDA_EDC_DOCS_DIR", INSTANCE / "documents")).expa
 DOCS_DIR.mkdir(parents=True, exist_ok=True)
 ROLES = ["Super Admin", "Principal Investigator", "Research Coordinator", "Data Entry Researcher", "Statistician", "Auditor"]
 ROLE_PERMS = {
- "Super Admin": {"read","write","manage_users","manage_settings","export","export_identified","backup","restore","audit"},
- "Principal Investigator": {"read","write","review","export","audit"},
+ "Super Admin": {"read","write","manage_users","manage_settings","archive_participants","export","export_identified","backup","restore","audit"},
+ "Principal Investigator": {"read","write","review","archive_participants","export","audit"},
  "Research Coordinator": {"read","write","screen","followup","query"},
  "Data Entry Researcher": {"read","write","screen","followup"},
  "Statistician": {"read_deidentified","analytics","export"},
@@ -40,7 +40,7 @@ DRP_OPTIONS = {
  "status": {"S1":"Solved", "S2":"Partially Solved", "S3":"Not Solved", "S4":"Unknown"},
 }
 
-app = FastAPI(title=APP_TITLE, version="1.1.0", docs_url=None, redoc_url=None)
+app = FastAPI(title=APP_TITLE, version="1.2.0", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 class SetupIn(BaseModel): username: str = Field(min_length=3, max_length=40); full_name: str = Field(min_length=2,max_length=100); password: str = Field(min_length=12,max_length=200)
@@ -59,6 +59,8 @@ class HartwigIn(BaseModel): assessment_date: str; participant_id: int; level: st
 class DrpIn(BaseModel): assessment_date: str; participant_id: int; problem_code: str; cause_code: str; intervention_code: str; acceptance_code: str; status_code: str; notes: str=""
 class QueryIn(BaseModel): participant_id: int|None=None; query_text: str=Field(min_length=3,max_length=2000)
 class QueryUpdate(BaseModel): status: str; response: str=""
+class ArchiveIn(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
 
 login_attempts: dict[str,list[float]] = {}
 
@@ -85,16 +87,19 @@ def check_csrf(request: Request, user=Depends(require_user)):
         if not supplied or not secrets.compare_digest(supplied,user["csrf"]): raise HTTPException(403,"Invalid security token; refresh and retry")
     return user
 
+def _audit_in_transaction(con, user_id, action, entity, entity_id="", details=None, ip=""):
+    con.execute("INSERT INTO audit_log(user_id,action,entity,entity_id,details_json,ip_address,created_at) VALUES(?,?,?,?,?,?,?)",(user_id,action,entity,str(entity_id),json.dumps(details or {},ensure_ascii=False),ip,now_iso()))
+
 def audit(user_id, action, entity, entity_id="", details=None, ip=""):
     with connect() as con:
-        con.execute("INSERT INTO audit_log(user_id,action,entity,entity_id,details_json,ip_address,created_at) VALUES(?,?,?,?,?,?,?)",(user_id,action,entity,str(entity_id),json.dumps(details or {},ensure_ascii=False),ip,now_iso()))
+        _audit_in_transaction(con, user_id, action, entity, entity_id, details, ip)
 
 def ensure_access(user, participant_id, write=False):
     if user["role"]=="Statistician":
         if write: raise HTTPException(403,"Statistician access is read-only")
     with connect() as con:
         row=con.execute("SELECT * FROM participants WHERE id=?",(participant_id,)).fetchone()
-    if not row: raise HTTPException(404,"Participant not found")
+    if not row or row["archived"]: raise HTTPException(404,"Participant not found or removed")
     if write and row["withdrawn"]: raise HTTPException(409,"Participant has withdrawn; new study data entry is disabled")
     return dict(row)
 
@@ -143,7 +148,7 @@ def home(): return FileResponse(ROOT / "static" / "index.html")
 @app.get("/api/status")
 def status():
     with connect() as con: count=con.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
-    return {"setup_required":count==0,"app":APP_TITLE,"version":"1.1.0"}
+    return {"setup_required":count==0,"app":APP_TITLE,"version":"1.2.0"}
 
 @app.post("/api/setup")
 def setup(data: SetupIn, request: Request, response: Response):
@@ -238,10 +243,11 @@ def update_user(uid:int,data:UserUpdate,request:Request,user=Depends(check_csrf)
     return {"ok":True}
 
 @app.get("/api/participants")
-def list_participants(q:str="", status_filter:str="", user=Depends(require_user)):
-    if user["role"]=="Statistician": pass
+def list_participants(q:str="", status_filter:str="", archived:bool=False, user=Depends(require_user)):
+    if archived and "archive_participants" not in ROLE_PERMS[user["role"]]:
+        raise HTTPException(403,"Only the Super Admin or Principal Investigator may view removed participants")
     with connect() as con:
-        rows=con.execute("SELECT * FROM participants ORDER BY id DESC").fetchall()
+        rows=con.execute("SELECT * FROM participants WHERE archived=? ORDER BY id DESC",(int(archived),)).fetchall()
     result=[]
     for r in rows:
         p=participant_out(r,user)
@@ -285,9 +291,19 @@ def get_participant(pid:int,user=Depends(require_user)):
 @app.patch("/api/participants/{pid}")
 def update_participant(pid:int,data:dict,request:Request,user=Depends(check_csrf)):
     if "write" not in ROLE_PERMS[user["role"]]: raise HTTPException(403,"Read-only role")
+    expected_updated_at=data.pop("expected_updated_at",None)
+    correction_reason=data.pop("correction_reason","")
+    if not isinstance(correction_reason,str) or len(correction_reason)>500: raise HTTPException(422,"Invalid correction reason")
     allowed={"age","trimester","screening_status","consent_status","demographics","obstetric","clinical","hospital_code","withdrawn"}
     if set(data)-allowed: raise HTTPException(422,"Unknown participant fields")
     current=ensure_access(user,pid,True); updates=[]; vals=[]
+    if expected_updated_at is not None and not correction_reason.strip(): raise HTTPException(422,"A correction reason is required")
+    if expected_updated_at is not None and expected_updated_at!=current["updated_at"]:
+        raise HTTPException(409,"This participant changed since you opened the form. Reopen and try again.")
+    for key in ("demographics","obstetric","clinical"):
+        if key in data and not isinstance(data[key],dict): raise HTTPException(422,f"{key} must be an object")
+    if "hospital_code" in data and user["role"] not in ("Super Admin","Principal Investigator","Research Coordinator"):
+        raise HTTPException(403,"Hospital code access is restricted")
     proposed_screen=data.get("screening_status",current["screening_status"])
     proposed_consent=data.get("consent_status",current["consent_status"])
     if proposed_screen not in ("Pending","Eligible","Not eligible","Screening failure"):
@@ -315,15 +331,39 @@ def update_participant(pid:int,data:dict,request:Request,user=Depends(check_csrf
         elif key=="withdrawn": updates.append("withdrawn=?"); vals.append(int(bool(val)))
     if "write" not in ROLE_PERMS[user["role"]]: raise HTTPException(403,"Read-only role")
     if not updates: raise HTTPException(422,"No updates provided")
-    updates.append("updated_at=?"); vals.extend([now_iso(),pid])
-    with connect() as con: con.execute("UPDATE participants SET "+", ".join(updates)+" WHERE id=?",vals)
-    audit(user["id"],"PARTICIPANT_UPDATED","participant",pid,{"changed_fields":list(data.keys())},request.client.host if request.client else "")
+    updates.append("updated_at=?"); vals.extend([datetime.now(timezone.utc).isoformat(timespec="microseconds"),pid,current["updated_at"]])
+    with connect() as con:
+        result=con.execute("UPDATE participants SET "+", ".join(updates)+" WHERE id=? AND archived=0 AND withdrawn=0 AND updated_at=?",vals)
+        if result.rowcount!=1: raise HTTPException(409,"Participant changed or was removed. Reopen and try again.")
+        _audit_in_transaction(con,user["id"],"PARTICIPANT_UPDATED","participant",pid,{"changed_fields":list(data.keys()),"reason":correction_reason.strip()},request.client.host if request.client else "")
     return {"ok":True}
+
+def _set_archived(pid:int, data:ArchiveIn, archived:bool, request:Request, user):
+    if "archive_participants" not in ROLE_PERMS[user["role"]]:
+        raise HTTPException(403,"Only the Super Admin or Principal Investigator may remove or restore participants")
+    reason=data.reason.strip()
+    if not reason: raise HTTPException(422,"A reason is required")
+    with connect() as con:
+        row=con.execute("SELECT id,study_id,archived FROM participants WHERE id=?",(pid,)).fetchone()
+        if not row: raise HTTPException(404,"Participant not found")
+        if bool(row["archived"])==archived: raise HTTPException(409,"Participant is already in this state")
+        result=con.execute("UPDATE participants SET archived=?,updated_at=? WHERE id=? AND archived=?",(int(archived),datetime.now(timezone.utc).isoformat(timespec="microseconds"),pid,int(not archived)))
+        if result.rowcount!=1: raise HTTPException(409,"Participant changed. Refresh and retry.")
+        _audit_in_transaction(con,user["id"],"PARTICIPANT_REMOVED" if archived else "PARTICIPANT_RESTORED","participant",pid,{"study_id":row["study_id"],"reason":reason},request.client.host if request.client else "")
+    return {"ok":True,"archived":archived}
+
+@app.post("/api/participants/{pid}/archive")
+def archive_participant(pid:int,data:ArchiveIn,request:Request,user=Depends(check_csrf)):
+    return _set_archived(pid,data,True,request,user)
+
+@app.post("/api/participants/{pid}/restore")
+def restore_participant(pid:int,data:ArchiveIn,request:Request,user=Depends(check_csrf)):
+    return _set_archived(pid,data,False,request,user)
 
 @app.get("/api/visits")
 def list_visits(user=Depends(require_user)):
     with connect() as con:
-        rows=con.execute("SELECT v.*,p.study_id FROM visits v JOIN participants p ON p.id=v.participant_id WHERE p.withdrawn=0 ORDER BY v.visit_date DESC,v.id DESC").fetchall()
+        rows=con.execute("SELECT v.*,p.study_id FROM visits v JOIN participants p ON p.id=v.participant_id WHERE p.archived=0 AND p.withdrawn=0 ORDER BY v.visit_date DESC,v.id DESC").fetchall()
     return [dict(r) for r in rows]
 
 @app.post("/api/participants/{pid}/visits")
@@ -391,15 +431,15 @@ def save_drp(data:DrpIn,request:Request,user=Depends(check_csrf)):
 def dashboard(user=Depends(require_user)):
     if user["role"]=="Statistician": pass
     with connect() as con:
-        total=con.execute("SELECT COUNT(*) n FROM participants WHERE withdrawn=0").fetchone()["n"]
-        eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND withdrawn=0").fetchone()["n"]
-        pending=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Pending' AND withdrawn=0").fetchone()["n"]
-        consent=con.execute("SELECT COUNT(*) n FROM participants WHERE consent_status='Obtained' AND withdrawn=0").fetchone()["n"]
-        visit_count=con.execute("SELECT COUNT(*) n FROM visits").fetchone()["n"]
-        symptom_total=con.execute("SELECT COUNT(*) n FROM symptom_entries WHERE severity>0").fetchone()["n"]
-        completed=con.execute("SELECT COUNT(*) n FROM assessments").fetchone()["n"]
-        bysym=con.execute("SELECT symptom,COUNT(*) count FROM symptom_entries WHERE severity>0 GROUP BY symptom ORDER BY count DESC").fetchall()
-        trim=con.execute("SELECT trimester,COUNT(*) count FROM participants WHERE withdrawn=0 GROUP BY trimester").fetchall()
+        total=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0").fetchone()["n"]
+        eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND archived=0 AND withdrawn=0").fetchone()["n"]
+        pending=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Pending' AND archived=0 AND withdrawn=0").fetchone()["n"]
+        consent=con.execute("SELECT COUNT(*) n FROM participants WHERE consent_status='Obtained' AND archived=0 AND withdrawn=0").fetchone()["n"]
+        visit_count=con.execute("SELECT COUNT(*) n FROM visits WHERE participant_id IN (SELECT id FROM participants WHERE archived=0)").fetchone()["n"]
+        symptom_total=con.execute("SELECT COUNT(*) n FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0").fetchone()["n"]
+        completed=con.execute("SELECT COUNT(*) n FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0)").fetchone()["n"]
+        bysym=con.execute("SELECT symptom,COUNT(*) count FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0 GROUP BY symptom ORDER BY count DESC").fetchall()
+        trim=con.execute("SELECT trimester,COUNT(*) count FROM participants WHERE archived=0 AND withdrawn=0 GROUP BY trimester").fetchall()
         recent=con.execute("SELECT a.*,u.full_name,p.study_id FROM audit_log a LEFT JOIN users u ON u.id=a.user_id LEFT JOIN participants p ON CAST(p.id AS TEXT)=a.entity_id ORDER BY a.id DESC LIMIT 8").fetchall()
     with connect() as con:
         target_row=con.execute("SELECT value FROM app_settings WHERE key='sample_size_target'").fetchone()
@@ -409,12 +449,12 @@ def dashboard(user=Depends(require_user)):
 @app.get("/api/analytics")
 def analytics(user=Depends(require_user)):
     with connect() as con:
-        count=con.execute("SELECT COUNT(*) n FROM participants WHERE withdrawn=0").fetchone()["n"]
-        symptom=con.execute("SELECT symptom,COUNT(*) n,AVG(severity) avg_severity FROM symptom_entries WHERE severity>0 GROUP BY symptom").fetchall()
-        assessments=con.execute("SELECT assessment_type,category,COUNT(*) n FROM assessments GROUP BY assessment_type,category ORDER BY assessment_type,category").fetchall()
-        trimester=con.execute("SELECT trimester,COUNT(*) n FROM participants WHERE withdrawn=0 GROUP BY trimester").fetchall()
-        hbs=[r[0] for r in con.execute("SELECT hb FROM visits WHERE hb IS NOT NULL").fetchall()]
-        oisem=[r[0] for r in con.execute("SELECT total_score FROM assessments WHERE assessment_type='OISEM-P'").fetchall()]
+        count=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0").fetchone()["n"]
+        symptom=con.execute("SELECT symptom,COUNT(*) n,AVG(severity) avg_severity FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0 GROUP BY symptom").fetchall()
+        assessments=con.execute("SELECT assessment_type,category,COUNT(*) n FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) GROUP BY assessment_type,category ORDER BY assessment_type,category").fetchall()
+        trimester=con.execute("SELECT trimester,COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0 GROUP BY trimester").fetchall()
+        hbs=[r["hb"] for r in con.execute("SELECT hb FROM visits WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND hb IS NOT NULL").fetchall()]
+        oisem=[r["total_score"] for r in con.execute("SELECT total_score FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND assessment_type='OISEM-P'").fetchall()]
     def stats(vals):
         vals=sorted(float(x) for x in vals if x is not None)
         if not vals:return {"n":0,"mean":None,"median":None,"min":None,"max":None}
@@ -424,7 +464,7 @@ def analytics(user=Depends(require_user)):
 
 @app.get("/api/queries")
 def queries(user=Depends(require_user)):
-    with connect() as con: rows=con.execute("SELECT q.*,p.study_id,u.full_name assigned_name FROM data_queries q LEFT JOIN participants p ON p.id=q.participant_id LEFT JOIN users u ON u.id=q.assigned_to ORDER BY q.id DESC").fetchall()
+    with connect() as con: rows=con.execute("SELECT q.*,p.study_id,u.full_name assigned_name FROM data_queries q LEFT JOIN participants p ON p.id=q.participant_id LEFT JOIN users u ON u.id=q.assigned_to WHERE q.participant_id IS NULL OR p.archived=0 ORDER BY q.id DESC").fetchall()
     return [dict(r) for r in rows]
 @app.post("/api/queries")
 def create_query(data:QueryIn,request:Request,user=Depends(check_csrf)):
@@ -439,7 +479,7 @@ def update_query(qid:int,data:QueryUpdate,request:Request,user=Depends(check_csr
     if user["role"] not in ("Super Admin","Principal Investigator","Research Coordinator"): raise HTTPException(403,"Not authorized")
     if data.status not in ("Open","Assigned","Answered","Resolved","Closed"): raise HTTPException(422,"Invalid query status")
     with connect() as con:
-        if not con.execute("SELECT id FROM data_queries WHERE id=?",(qid,)).fetchone(): raise HTTPException(404,"Query not found")
+        if not con.execute("SELECT q.id FROM data_queries q LEFT JOIN participants p ON p.id=q.participant_id WHERE q.id=? AND (q.participant_id IS NULL OR p.archived=0)",(qid,)).fetchone(): raise HTTPException(404,"Query not found")
         con.execute("UPDATE data_queries SET status=?,response=?,updated_at=? WHERE id=?",(data.status,data.response,now_iso(),qid))
     audit(user["id"],"QUERY_UPDATED","query",qid,{"status":data.status})
     return {"ok":True}
@@ -568,15 +608,16 @@ def _deid_participant_base(p: dict[str, Any]) -> dict[str, Any]:
 
 def _fetch_export_data():
     with connect() as con:
-        participants = [dict(r) for r in con.execute("SELECT * FROM participants ORDER BY id").fetchall()]
-        visits = [dict(r) for r in con.execute("SELECT v.*,p.study_id FROM visits v JOIN participants p ON p.id=v.participant_id ORDER BY p.id,v.visit_date,v.id").fetchall()]
-        symptoms = [dict(r) for r in con.execute("SELECT s.*,p.study_id FROM symptom_entries s JOIN participants p ON p.id=s.participant_id ORDER BY p.id,s.entry_date,s.id").fetchall()]
-        assessments = [dict(r) for r in con.execute("SELECT a.*,p.study_id FROM assessments a JOIN participants p ON p.id=a.participant_id ORDER BY p.id,a.assessment_date,a.id").fetchall()]
-        drps = [dict(r) for r in con.execute("SELECT d.*,p.study_id FROM drps d JOIN participants p ON p.id=d.participant_id ORDER BY p.id,d.assessment_date,d.id").fetchall()]
-        queries = [dict(r) for r in con.execute("SELECT q.*,p.study_id,u.username AS created_by_username,au.username AS assigned_to_username FROM data_queries q LEFT JOIN participants p ON p.id=q.participant_id LEFT JOIN users u ON u.id=q.created_by LEFT JOIN users au ON au.id=q.assigned_to ORDER BY q.id").fetchall()]
-        documents = [dict(r) for r in con.execute("SELECT d.*,p.study_id FROM participant_documents d JOIN participants p ON p.id=d.participant_id ORDER BY p.id,d.id").fetchall()]
+        participants = [dict(r) for r in con.execute("SELECT * FROM participants WHERE archived=0 ORDER BY id").fetchall()]
+        visits = [dict(r) for r in con.execute("SELECT v.*,p.study_id FROM visits v JOIN participants p ON p.id=v.participant_id WHERE p.archived=0 ORDER BY p.id,v.visit_date,v.id").fetchall()]
+        symptoms = [dict(r) for r in con.execute("SELECT s.*,p.study_id FROM symptom_entries s JOIN participants p ON p.id=s.participant_id WHERE p.archived=0 ORDER BY p.id,s.entry_date,s.id").fetchall()]
+        assessments = [dict(r) for r in con.execute("SELECT a.*,p.study_id FROM assessments a JOIN participants p ON p.id=a.participant_id WHERE p.archived=0 ORDER BY p.id,a.assessment_date,a.id").fetchall()]
+        drps = [dict(r) for r in con.execute("SELECT d.*,p.study_id FROM drps d JOIN participants p ON p.id=d.participant_id WHERE p.archived=0 ORDER BY p.id,d.assessment_date,d.id").fetchall()]
+        queries = [dict(r) for r in con.execute("SELECT q.*,p.study_id,u.username AS created_by_username,au.username AS assigned_to_username FROM data_queries q LEFT JOIN participants p ON p.id=q.participant_id LEFT JOIN users u ON u.id=q.created_by LEFT JOIN users au ON au.id=q.assigned_to WHERE q.participant_id IS NULL OR p.archived=0 ORDER BY q.id").fetchall()]
+        documents = [dict(r) for r in con.execute("SELECT d.*,p.study_id FROM participant_documents d JOIN participants p ON p.id=d.participant_id WHERE p.archived=0 ORDER BY p.id,d.id").fetchall()]
         audit_rows = [dict(r) for r in con.execute("SELECT a.*,u.username,u.role FROM audit_log a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id").fetchall()]
-    return participants, visits, symptoms, assessments, drps, queries, documents, audit_rows
+        participant_refs = [dict(r) for r in con.execute("SELECT id,study_id FROM participants").fetchall()]
+    return participants, visits, symptoms, assessments, drps, queries, documents, audit_rows, participant_refs
 
 def _participant_lookup(participants):
     return {p["id"]: p for p in participants}
@@ -587,8 +628,8 @@ def _bool_label(value):
     return ""
 
 def _build_export_sheets(data):
-    participants, visits, symptoms, assessments, drps, queries, documents, audit_rows = data
-    pmap = _participant_lookup(participants)
+    participants, visits, symptoms, assessments, drps, queries, documents, audit_rows, participant_refs = data
+    pmap = _participant_lookup(participant_refs)
     master = [_deid_participant_base(p) for p in participants]
 
     screening_rows, demographic_rows, obstetric_rows, lab_rows, medication_rows, crf_drp_rows = [], [], [], [], [], []
@@ -679,6 +720,7 @@ def _build_export_sheets(data):
         ("Trimester","Protocol trimester value recorded for the participant."),
         ("Consent status","Consent status stored in the participant record; document verification remains a study-team responsibility."),
         ("Withdrawal status","Withdrawal flag from the participant record; withdrawn records are retained and labelled in the export."),
+        ("Removed participants","Archived records and their linked clinical data are excluded from research exports; audit events remain."),
         ("OISEM-P","Seven protocol symptoms, each 0–3; calculated total range 0–21. No unapproved severity cutoff is applied."),
         ("Naranjo","Ten protocol questions; item answer and derived score exported separately, with standard category."),
         ("Hartwig & Siegel","Levels 1, 2, 3, 4a, 4b, 5, 6, 7; Mild 1–2, Moderate 3–4b, Severe 5–7."),
@@ -803,12 +845,12 @@ def export_xlsx(user=Depends(require_perm("export"))):
 @app.get("/api/report.pdf")
 def report_pdf(user=Depends(require_perm("export"))):
     with connect() as con:
-        total=con.execute("SELECT COUNT(*) n FROM participants WHERE withdrawn=0").fetchone()["n"]
-        eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND withdrawn=0").fetchone()["n"]
-        consented=con.execute("SELECT COUNT(*) n FROM participants WHERE consent_status='Obtained' AND withdrawn=0").fetchone()["n"]
-        symptoms=con.execute("SELECT symptom,COUNT(*) n,ROUND(AVG(severity),2) avg_severity FROM symptom_entries WHERE severity>0 GROUP BY symptom ORDER BY n DESC").fetchall()
-        assessment=con.execute("SELECT assessment_type,category,COUNT(*) n FROM assessments GROUP BY assessment_type,category ORDER BY assessment_type,category").fetchall()
-        visits=con.execute("SELECT COUNT(*) n FROM visits").fetchone()["n"]
+        total=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0").fetchone()["n"]
+        eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND archived=0 AND withdrawn=0").fetchone()["n"]
+        consented=con.execute("SELECT COUNT(*) n FROM participants WHERE consent_status='Obtained' AND archived=0 AND withdrawn=0").fetchone()["n"]
+        symptoms=con.execute("SELECT symptom,COUNT(*) n,ROUND(AVG(severity),2) avg_severity FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0 GROUP BY symptom ORDER BY n DESC").fetchall()
+        assessment=con.execute("SELECT assessment_type,category,COUNT(*) n FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) GROUP BY assessment_type,category ORDER BY assessment_type,category").fetchall()
+        visits=con.execute("SELECT COUNT(*) n FROM visits WHERE participant_id IN (SELECT id FROM participants WHERE archived=0)").fetchone()["n"]
     output=io.BytesIO(); doc=SimpleDocTemplate(output,pagesize=A4,rightMargin=36,leftMargin=36,topMargin=36,bottomMargin=36)
     styles=getSampleStyleSheet(); story=[Paragraph("IDA Research EDC — Study Summary",styles["Title"]),Spacer(1,10)]
     story.append(Paragraph(html.escape("A Prospective Observational Study on the Side Effects of Oral Iron Supplementation Among Pregnant Women with Iron Deficiency Anemia"),styles["BodyText"]))
@@ -830,12 +872,12 @@ def report_pdf(user=Depends(require_perm("export"))):
 @app.get("/api/report.docx")
 def report_docx(user=Depends(require_perm("export"))):
     with connect() as con:
-        total=con.execute("SELECT COUNT(*) n FROM participants WHERE withdrawn=0").fetchone()["n"]
-        eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND withdrawn=0").fetchone()["n"]
-        consented=con.execute("SELECT COUNT(*) n FROM participants WHERE consent_status='Obtained' AND withdrawn=0").fetchone()["n"]
-        symptoms=con.execute("SELECT symptom,COUNT(*) n,ROUND(AVG(severity),2) avg_severity FROM symptom_entries WHERE severity>0 GROUP BY symptom ORDER BY n DESC").fetchall()
-        assessment=con.execute("SELECT assessment_type,category,COUNT(*) n FROM assessments GROUP BY assessment_type,category ORDER BY assessment_type,category").fetchall()
-        visits=con.execute("SELECT COUNT(*) n FROM visits").fetchone()["n"]
+        total=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0").fetchone()["n"]
+        eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND archived=0 AND withdrawn=0").fetchone()["n"]
+        consented=con.execute("SELECT COUNT(*) n FROM participants WHERE consent_status='Obtained' AND archived=0 AND withdrawn=0").fetchone()["n"]
+        symptoms=con.execute("SELECT symptom,COUNT(*) n,ROUND(AVG(severity),2) avg_severity FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0 GROUP BY symptom ORDER BY n DESC").fetchall()
+        assessment=con.execute("SELECT assessment_type,category,COUNT(*) n FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) GROUP BY assessment_type,category ORDER BY assessment_type,category").fetchall()
+        visits=con.execute("SELECT COUNT(*) n FROM visits WHERE participant_id IN (SELECT id FROM participants WHERE archived=0)").fetchone()["n"]
     doc=Document(); doc.add_heading("IDA Research EDC — Study Summary",0)
     doc.add_paragraph("A Prospective Observational Study on the Side Effects of Oral Iron Supplementation Among Pregnant Women with Iron Deficiency Anemia")
     doc.add_paragraph("Study site: Maa Hospital, Kalol, Gujarat, India")
