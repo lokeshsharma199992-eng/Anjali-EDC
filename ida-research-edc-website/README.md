@@ -90,3 +90,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 Never use real patient data in a development/test copy. Verify calculations, data exports, permissions and backups independently before any research use.
+
+### Deployment responsiveness
+
+PostgreSQL mode reuses a bounded connection pool and checks pooled connections before reuse. Transient connection failures return HTTP 503; writes are never automatically retried. Versioned frontend assets and a network-only service worker prevent stale participant controls. Free Render instances can still spin down while idle; this is a hosting-plan limitation, not eliminated by application changes.
