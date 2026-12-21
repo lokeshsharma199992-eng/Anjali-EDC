@@ -14,11 +14,12 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from docx import Document
-from .db import connect, init_db, ROOT, INSTANCE
+from .db import connect, init_db, warm_db, close_db, DatabaseUnavailable, ROOT, INSTANCE
 from .security import password_hash, verify_password, token_hash, now_iso, expiry_iso, encrypt_text, decrypt_text, encrypt_bytes, decrypt_bytes
 from .storage import ensure_storage_bucket, upload_encrypted_document, download_encrypted_document
 
 APP_TITLE = "IDA Research EDC"
+APP_VERSION = "1.2.1"
 DOCS_DIR = Path(os.environ.get("IDA_EDC_DOCS_DIR", INSTANCE / "documents")).expanduser()
 DOCS_DIR.mkdir(parents=True, exist_ok=True)
 ROLES = ["Super Admin", "Principal Investigator", "Research Coordinator", "Data Entry Researcher", "Statistician", "Auditor"]
@@ -40,7 +41,7 @@ DRP_OPTIONS = {
  "status": {"S1":"Solved", "S2":"Partially Solved", "S3":"Not Solved", "S4":"Unknown"},
 }
 
-app = FastAPI(title=APP_TITLE, version="1.2.0", docs_url=None, redoc_url=None)
+app = FastAPI(title=APP_TITLE, version=APP_VERSION, docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 class SetupIn(BaseModel): username: str = Field(min_length=3, max_length=40); full_name: str = Field(min_length=2,max_length=100); password: str = Field(min_length=12,max_length=200)
@@ -131,12 +132,24 @@ async def security_headers(request:Request, call_next):
     response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"]="no-store"
+    elif request.url.path == "/" or request.url.path in ("/static/index.html","/static/app.js","/static/styles.css","/sw.js"):
+        response.headers["Cache-Control"]="no-cache, must-revalidate"
     return response
+
+@app.exception_handler(DatabaseUnavailable)
+async def database_unavailable(request: Request, exc: DatabaseUnavailable):
+    # Do not expose database connection details, and never retry a write automatically.
+    return JSONResponse(status_code=503, content={"detail":"Database temporarily unavailable. Please wait a moment and try again. If saving a record, check that it was not already saved before retrying."}, headers={"Cache-Control":"no-store","Retry-After":"5"})
 
 @app.on_event("startup")
 def startup():
+    warm_db()
     init_db()
     ensure_storage_bucket()
+
+@app.on_event("shutdown")
+def shutdown():
+    close_db()
 
 @app.get("/sw.js")
 def service_worker():
@@ -147,8 +160,8 @@ def home(): return FileResponse(ROOT / "static" / "index.html")
 
 @app.get("/api/status")
 def status():
-    with connect() as con: count=con.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
-    return {"setup_required":count==0,"app":APP_TITLE,"version":"1.2.0"}
+    with connect() as con: existing=con.execute("SELECT 1 AS present FROM users LIMIT 1").fetchone()
+    return {"setup_required":existing is None,"app":APP_TITLE,"version":APP_VERSION}
 
 @app.post("/api/setup")
 def setup(data: SetupIn, request: Request, response: Response):
@@ -431,17 +444,18 @@ def save_drp(data:DrpIn,request:Request,user=Depends(check_csrf)):
 def dashboard(user=Depends(require_user)):
     if user["role"]=="Statistician": pass
     with connect() as con:
-        total=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0").fetchone()["n"]
-        eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND archived=0 AND withdrawn=0").fetchone()["n"]
-        pending=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Pending' AND archived=0 AND withdrawn=0").fetchone()["n"]
-        consent=con.execute("SELECT COUNT(*) n FROM participants WHERE consent_status='Obtained' AND archived=0 AND withdrawn=0").fetchone()["n"]
+        counts=con.execute("""SELECT COUNT(*) AS total,
+            COUNT(CASE WHEN screening_status='Eligible' THEN 1 END) AS eligible,
+            COUNT(CASE WHEN screening_status='Pending' THEN 1 END) AS pending,
+            COUNT(CASE WHEN consent_status='Obtained' THEN 1 END) AS consent
+            FROM participants WHERE archived=0 AND withdrawn=0""").fetchone()
+        total,eligible,pending,consent=(counts[k] for k in ("total","eligible","pending","consent"))
         visit_count=con.execute("SELECT COUNT(*) n FROM visits WHERE participant_id IN (SELECT id FROM participants WHERE archived=0)").fetchone()["n"]
         symptom_total=con.execute("SELECT COUNT(*) n FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0").fetchone()["n"]
         completed=con.execute("SELECT COUNT(*) n FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0)").fetchone()["n"]
         bysym=con.execute("SELECT symptom,COUNT(*) count FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0 GROUP BY symptom ORDER BY count DESC").fetchall()
         trim=con.execute("SELECT trimester,COUNT(*) count FROM participants WHERE archived=0 AND withdrawn=0 GROUP BY trimester").fetchall()
         recent=con.execute("SELECT a.*,u.full_name,p.study_id FROM audit_log a LEFT JOIN users u ON u.id=a.user_id LEFT JOIN participants p ON CAST(p.id AS TEXT)=a.entity_id ORDER BY a.id DESC LIMIT 8").fetchall()
-    with connect() as con:
         target_row=con.execute("SELECT value FROM app_settings WHERE key='sample_size_target'").fetchone()
     target=int(target_row["value"]) if target_row and str(target_row["value"]).isdigit() and int(target_row["value"])>0 else 96
     return {"target":target,"participants":total,"eligible":eligible,"pending_screening":pending,"consented":consent,"visits":visit_count,"symptom_reports":symptom_total,"assessments":completed,"enrollment_percent":round(total/target*100,1),"symptom_distribution":[dict(x) for x in bysym],"trimester_distribution":[dict(x) for x in trim],"recent_activity":[dict(x) for x in recent]}
