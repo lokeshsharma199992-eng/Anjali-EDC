@@ -1,0 +1,8 @@
+instance/
+*.sqlite*
+*.db
+*.key
+.env*
+.vercel/
+__pycache__/
+*.pyc

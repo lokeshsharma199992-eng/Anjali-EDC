@@ -36,7 +36,7 @@ function selectField(label,name,options,value=''){return `<div class="field"><la
 function textareaField(label,name,value=''){return `<div class="field"><label for="${esc(name)}">${esc(label)}</label><textarea id="${esc(name)}" name="${esc(name)}">${esc(value)}</textarea></div>`}
 function formValues(form){const d={};new FormData(form).forEach((v,k)=>d[k]=String(v).trim());return d;}
 function renderLogin(setup=false){
- const app=$('#app');app.innerHTML=`<main class="login-screen"><section class="card login-card"><div class="login-brand"><img src="/static/logo.svg"><div><strong>IDA Research EDC</strong><small>CLINICAL RESEARCH DATA CAPTURE</small></div></div>${setup?`<div class="eyebrow">FIRST-TIME CONFIGURATION</div><h1>Create Super Admin</h1><p>Create the first administrator account for this installation. There is no shared default password. Save your credentials securely.</p><form id="setup-form">${field('Full name','full_name','text','', 'required autocomplete="name"')}${field('Username','username','text','','required minlength="3" autocomplete="username"')}${field('Password (minimum 12 characters)','password','password','','required minlength="12" autocomplete="new-password"')}${field('Confirm password','confirm','password','','required minlength="12" autocomplete="new-password"')}<button class="btn primary" type="submit">Create secure administrator</button></form>`:`<div class="eyebrow">SECURE SIGN IN</div><h1>Welcome back</h1><p>Sign in with the account created by your study administrator.</p><form id="login-form">${field('Username','username','text','','required autocomplete="username"')}${field('Password','password','password','','required autocomplete="current-password"')}<button class="btn primary" type="submit">Sign in to workspace</button></form>`}<div class="setup-note">Local installation · Data stored in your local database. Never use this preview or a public repository for identifiable patient data.</div></section></main><div id="toast"></div>`;
+ const app=$('#app');app.innerHTML=`<main class="login-screen"><section class="card login-card"><div class="login-brand"><img src="/static/logo.svg"><div><strong>IDA Research EDC</strong><small>CLINICAL RESEARCH DATA CAPTURE</small></div></div>${setup?`<div class="eyebrow">FIRST-TIME CONFIGURATION</div><h1>Create Super Admin</h1><p>Create the first administrator account for this installation. There is no shared default password. Save your credentials securely.</p><form id="setup-form">${field('Full name','full_name','text','', 'required autocomplete="name"')}${field('Username','username','text','','required minlength="3" autocomplete="username"')}${field('Password (minimum 12 characters)','password','password','','required minlength="12" autocomplete="new-password"')}${field('Confirm password','confirm','password','','required minlength="12" autocomplete="new-password"')}<button class="btn primary" type="submit">Create secure administrator</button></form>`:`<div class="eyebrow">SECURE SIGN IN</div><h1>Welcome back</h1><p>Sign in with the account created by your study administrator.</p><form id="login-form">${field('Username','username','text','','required autocomplete="username"')}${field('Password','password','password','','required autocomplete="current-password"')}<button class="btn primary" type="submit">Sign in to workspace</button></form>`}<div class="setup-note">Use only your assigned study account. Never enter identifiable information in a test workspace.</div></section></main><div id="toast"></div>`;
  if(setup)$('#setup-form').addEventListener('submit',async e=>{e.preventDefault();const d=formValues(e.currentTarget);if(d.password!==d.confirm)return toast('Passwords do not match');try{const r=await api('/api/setup',{method:'POST',body:{username:d.username,full_name:d.full_name,password:d.password}});state.csrf=r.csrf;await loadIdentity();await bootWorkspace()}catch(err){toast(err.message)}});
  else $('#login-form').addEventListener('submit',async e=>{e.preventDefault();const d=formValues(e.currentTarget);try{const r=await api('/api/login',{method:'POST',body:{username:d.username,password:d.password}});state.csrf=r.csrf;await loadIdentity();await bootWorkspace()}catch(err){toast(err.message)}});
 }
@@ -44,6 +44,7 @@ async function loadIdentity(){const m=await api('/api/me');state.user=m.user;sta
 async function init(){
  try{
   const s=await api('/api/status');
+  state.chunkedUploads=Boolean(s.chunked_uploads);
   if(s.setup_required){renderLogin(true);return}
   await loadIdentity();await bootWorkspace()
  }catch(e){
@@ -152,7 +153,7 @@ async function symptomDiaryPage(){await loadParticipants();return `${pageHead('S
 async function drpGlobalPage(){await loadParticipants();return `${pageHead('DRP assessment','Open participant-specific records to classify DRPs.')}<div class="card panel"><h3>Protocol classification</h3><div class="module-grid">${Object.entries(DRP).map(([k,v])=>`<div><strong>${k[0].toUpperCase()+k.slice(1)}</strong>${Object.entries(v).map(([c,t])=>`<div class="activity-row"><b>${c}</b><span>${t}</span></div>`).join('')}</div>`).join('')}</div></div><div class="card table-card" style="margin-top:12px"><div class="table-scroll"><table><thead><tr><th>Study ID</th><th>Age</th><th>Trimester</th><th></th></tr></thead><tbody>${state.participants.map(p=>`<tr><td>${p.study_id}</td><td>${p.age}</td><td>${p.trimester}</td><td><button class="btn small" data-open-participant="${p.id}" data-jump-tab="DRP Assessment">Assess</button></td></tr>`).join('')}</tbody></table></div></div>`}
 async function genericAssessmentIndex(type){await loadParticipants();return `${pageHead(type,'Open a participant to complete this protocol assessment.')}<div class="card table-card"><div class="table-scroll"><table><thead><tr><th>Study ID</th><th>Age</th><th>Trimester</th><th></th></tr></thead><tbody>${state.participants.map(p=>`<tr><td>${esc(p.study_id)}</td><td>${p.age}</td><td>${p.trimester}</td><td><button class="btn small" data-open-participant="${p.id}" data-jump-tab="${type}">Open assessment</button></td></tr>`).join('')||'<tr><td colspan="4" class="empty">No participants.</td></tr>'}</tbody></table></div></div>`}
 async function renderPage(){switch(state.page){case'Dashboard':return dashboard();case'Participants':return participantsPage();case'Screening':return screeningPage();case'eCRF Forms':return detailPage();case'Follow-ups':return followupsPage();case'Symptom Diary':return symptomDiaryPage();case'OISEM-P':return genericAssessmentIndex('OISEM-P');case'DRP Assessment':return drpGlobalPage();case'Naranjo':return genericAssessmentIndex('Naranjo');case'Hartwig & Siegel':return genericAssessmentIndex('Hartwig & Siegel');case'Analytics':return analyticsPage();case'Data Export':return exportPage();case'Data Queries':return queriesPage();case'Audit Trail':return auditPage();case'Administration':return adminPage();case'Settings':return settingsPage();default:return dashboard()}}
-async function renderApp(){document.documentElement.className=state.theme;const app=$('#app');app.innerHTML=`<div class="app"><aside class="sidebar" id="sidebar"><div class="brand"><img src="/static/logo.svg"><div><b>IDA Research EDC</b><small>CLINICAL RESEARCH PLATFORM</small></div><button class="icon-btn close-sidebar" data-action="close-menu">✕</button></div><div class="study-chip"><span class="live-dot"></span><strong>IDA-OBS-01</strong><small>Maa Hospital · Kalol</small></div><div class="nav-scroll">${visibleNav()}</div><div class="side-bottom"><div class="status-line"><span class="live-dot"></span><div><strong>Online database</strong><small>Connected session · local deployment</small></div></div><div class="user-line"><span class="user-avatar">${esc((state.user.full_name||'R').split(' ').map(x=>x[0]).slice(0,2).join('').toUpperCase())}</span><div><strong>${esc(state.user.full_name)}</strong><small>${esc(state.user.role)}</small></div><button class="icon-btn" data-nav="Administration">⚙</button></div></div></aside><div class="main"><header class="topbar"><div class="crumb"><button class="icon-btn hamburger" data-action="open-menu">☰</button><span>Study workspace</span> › <b>${esc(state.page)}</b></div><div class="top-actions"><span class="badge green"><span class="live-dot"></span>Online</span><button class="icon-btn" title="Toggle theme" data-action="theme">${state.theme==='dark'?'☼':'☾'}</button><span class="user-pill">${esc(state.user.role)}</span><button class="icon-btn" title="Log out" data-action="logout">↪</button></div></header><main class="content" id="page-content"><div class="empty">Loading…</div></main><footer class="page-footer"><span>IDA Research EDC · Local deployment</span><span>Study protocol configuration requires PI verification before real enrollment.</span></footer></div></div><div id="modal-root"></div><div id="toast"></div>`;
+async function renderApp(){document.documentElement.className=state.theme;const app=$('#app');app.innerHTML=`<div class="app"><aside class="sidebar" id="sidebar"><div class="brand"><img src="/static/logo.svg"><div><b>IDA Research EDC</b><small>CLINICAL RESEARCH PLATFORM</small></div><button class="icon-btn close-sidebar" data-action="close-menu">✕</button></div><div class="study-chip"><span class="live-dot"></span><strong>IDA-OBS-01</strong><small>Maa Hospital · Kalol</small></div><div class="nav-scroll">${visibleNav()}</div><div class="side-bottom"><div class="status-line"><span class="live-dot"></span><div><strong>Online database</strong><small>Connected session</small></div></div><div class="user-line"><span class="user-avatar">${esc((state.user.full_name||'R').split(' ').map(x=>x[0]).slice(0,2).join('').toUpperCase())}</span><div><strong>${esc(state.user.full_name)}</strong><small>${esc(state.user.role)}</small></div><button class="icon-btn" data-nav="Administration">⚙</button></div></div></aside><div class="main"><header class="topbar"><div class="crumb"><button class="icon-btn hamburger" data-action="open-menu">☰</button><span>Study workspace</span> › <b>${esc(state.page)}</b></div><div class="top-actions"><span class="badge green"><span class="live-dot"></span>Online</span><button class="icon-btn" title="Toggle theme" data-action="theme">${state.theme==='dark'?'☼':'☾'}</button><span class="user-pill">${esc(state.user.role)}</span><button class="icon-btn" title="Log out" data-action="logout">↪</button></div></header><main class="content" id="page-content"><div class="empty">Loading…</div></main><footer class="page-footer"><span>IDA Research EDC · Study workspace</span><span>Study protocol configuration requires PI verification before real enrollment.</span></footer></div></div><div id="modal-root"></div><div id="toast"></div>`;
  try{$('#page-content').innerHTML=await renderPage()}catch(e){$('#page-content').innerHTML=`<div class="card panel"><h3>Unable to load section</h3><p>${esc(e.message)}</p><button class="btn" onclick="location.reload()">Reload</button></div>`}
  bindPageEvents();
 }
@@ -179,6 +180,33 @@ function bindModalForms(){
  const uef=$('#user-edit-form');if(uef)submitForm('#user-edit-form',async e=>{const v=formValues(e.currentTarget);const body={full_name:v.full_name,role:v.role,active:v.active==='true'};if(v.password)body.password=v.password;await api('/api/users/'+uef.dataset.userId,{method:'PATCH',body});$('#modal-root').innerHTML='';await setPage('Administration');toast('User updated')});
 }
 async function submitForm(id,fn){const f=$(id);if(f)f.addEventListener('submit',async e=>{e.preventDefault();const button=f.querySelector('button[type=submit],button.btn.primary:not([type])');if(button?.disabled)return;if(button)button.disabled=true;try{await fn(e);$('#modal-root').innerHTML=''}catch(err){toast(err.message)}finally{if(button)button.disabled=false}})}
+async function uploadStudyDocument(pid,file,documentType,progress){
+ if(file.size>10*1024*1024)throw new Error('Maximum document size is 10 MB');
+ const path='/api/participants/'+pid;
+ if(!state.chunkedUploads || file.size<=4*1024*1024){
+  const fd=new FormData();fd.append('file',file);
+  progress('Uploading…');
+  return api(path+'/documents?document_type='+encodeURIComponent(documentType),{method:'POST',body:fd});
+ }
+ const root=path+'/document-uploads';
+ const {ticket,part_bytes}=await api(root,{method:'POST',body:{filename:file.name,content_type:file.type,size:file.size,document_type:documentType}});
+ let completing=false;
+ try{
+  for(let index=0;index<Math.ceil(file.size/part_bytes);index++){
+   const fd=new FormData();fd.append('ticket',ticket);fd.append('index',String(index));
+   fd.append('file',file.slice(index*part_bytes,(index+1)*part_bytes),'part.bin');
+   progress('Uploading '+(index+1)+' / '+Math.ceil(file.size/part_bytes));
+   await api(root+'/part',{method:'POST',body:fd});
+  }
+  completing=true;
+  progress('Saving…');
+  return await api(root+'/complete',{method:'POST',body:{ticket}});
+ }catch(err){
+  if(!completing)await api(root+'/cancel',{method:'POST',body:{ticket}}).catch(()=>{});
+  else throw new Error('Could not confirm upload. Check the document list before retrying.');
+  throw err;
+ }
+}
 function bindPageEvents(){
  $$('#app [data-nav]').forEach(x=>x.addEventListener('click',()=>setPage(x.dataset.nav)));
  $$('#app [data-action]').forEach(x=>x.addEventListener('click',async()=>{const a=x.dataset.action;try{
@@ -193,7 +221,18 @@ function bindPageEvents(){
   if(a==='edit-screening')showModal(editScreenModal());
   if(a==='edit-baseline')showModal(editBaselineModal(state.detail));
   if(a==='withdraw-participant'){if(!confirm('Record withdrawal for '+state.detail.study_id+'? The record will be retained for audit and removed from active cohort counts.'))return;await api('/api/participants/'+state.selected,{method:'PATCH',body:{withdrawn:true,consent_status:'Withdrawn'}});await openParticipant(state.selected);toast('Participant withdrawal recorded')}
-  if(a==='upload-document'){const file=$('#doc-file')?.files?.[0];if(!file)throw new Error('Select a PDF, PNG or JPEG first');const fd=new FormData();fd.append('file',file);fd.append('document_type',$('#doc-type').value);const h={'X-CSRF-Token':state.csrf};const r=await fetch(`/api/participants/${state.selected}/documents?document_type=${encodeURIComponent($('#doc-type').value)}`,{method:'POST',credentials:'same-origin',headers:h,body:fd});const j=await r.json();if(!r.ok)throw new Error(j.detail||'Upload failed');toast('Document uploaded');await refreshDocuments();}
+  if(a==='upload-document'){
+   const file=$('#doc-file')?.files?.[0],pid=state.selected;
+   if(!file)throw new Error('Select a PDF, PNG or JPEG first');
+   if(x.disabled)return;
+   x.disabled=true;
+   const label=x.textContent;
+   try{
+    await uploadStudyDocument(pid,file,$('#doc-type').value,msg=>{x.textContent=msg});
+    toast('Document uploaded');
+    if(pid===state.selected)await refreshDocuments();
+   }finally{x.disabled=false;x.textContent=label}
+  }
   if(a==='new-query')showModal(queryModal());
   if(a==='new-user')showModal(userModal());
   if(a==='theme'){state.theme=state.theme==='dark'?'light':'dark';localStorage.setItem('ida-theme',state.theme);renderApp()}
