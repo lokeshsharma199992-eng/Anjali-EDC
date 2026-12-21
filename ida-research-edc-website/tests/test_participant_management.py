@@ -2,6 +2,7 @@
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 # Never connect to a live database or storage account during these tests.
@@ -21,6 +22,23 @@ from app import db
 
 
 class ParticipantManagementTests(unittest.TestCase):
+    def test_status_and_frontend_cache_policy(self):
+        with TestClient(app) as client:
+            status = client.get("/api/status")
+            self.assertEqual(status.status_code, 200)
+            self.assertEqual(status.json()["version"], "1.2.1")
+            self.assertEqual(status.headers["cache-control"], "no-store")
+            page = client.get("/")
+            self.assertIn("app.js?v=1.2.1", page.text)
+            for path in ("/", "/static/app.js", "/static/styles.css", "/sw.js"):
+                self.assertIn("no-cache", client.get(path).headers["cache-control"])
+            from app.main import DatabaseUnavailable
+            with patch("app.main.connect", side_effect=DatabaseUnavailable("synthetic error")):
+                response = client.get("/api/status")
+                self.assertEqual(response.status_code, 503)
+                self.assertEqual(response.headers["retry-after"], "5")
+                self.assertNotIn("synthetic error", response.text)
+
     def test_edit_remove_restore(self):
         with TestClient(app) as client:
             r = client.post("/api/setup", json={"username":"admin","full_name":"Synthetic Admin","password":"synthetic-password"})

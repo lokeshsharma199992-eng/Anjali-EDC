@@ -1,9 +1,9 @@
-const CACHE='ida-edc-shell-v3-participant-management';
-const SHELL=['/','/static/index.html','/static/styles.css','/static/app.js','/static/logo.svg','/static/manifest.webmanifest'];
-self.addEventListener('install',e=>e.waitUntil(caches.open(CACHE).then(c=>c.addAll(SHELL.map(url=>new Request(url,{cache:'reload'})))).then(()=>self.skipWaiting())));
-self.addEventListener('activate',e=>e.waitUntil(caches.keys().then(keys=>Promise.all(keys.filter(k=>k!==CACHE).map(k=>caches.delete(k)))).then(()=>self.clients.claim())));
-self.addEventListener('fetch',e=>{
- const u=new URL(e.request.url);
- if(u.origin===location.origin && SHELL.includes(u.pathname)) e.respondWith(caches.match(e.request).then(hit=>hit||fetch(e.request)));
- // API responses and any patient data are deliberately network-only; they are not cached offline.
-});
+// Keep the installable PWA, but never serve outdated application code or clinical
+// responses from a service-worker cache. The app requires a live connection.
+self.addEventListener('install', e => e.waitUntil(self.skipWaiting()));
+self.addEventListener('activate', e => e.waitUntil(
+    caches.keys().then(keys => Promise.all(
+        keys.filter(key => key.startsWith('ida-edc-shell-')).map(key => caches.delete(key))
+    )).then(() => self.clients.claim())
+));
+// No fetch handler: all requests use the network and normal HTTP cache policy.

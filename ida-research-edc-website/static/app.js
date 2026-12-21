@@ -27,9 +27,9 @@ async function api(path,opts={}){
  if(opts.body&&!(opts.body instanceof FormData)){headers['Content-Type']='application/json';opts.body=JSON.stringify(opts.body)}
  if(['POST','PUT','PATCH','DELETE'].includes((opts.method||'GET').toUpperCase())&&state.csrf)headers['X-CSRF-Token']=state.csrf;
  const res=await fetch(path,{credentials:'same-origin',...opts,headers});
- if(res.status===401){state.user=null;state.csrf=null;renderLogin();throw new Error('Your session expired. Please log in again.')}
+ if(res.status===401){state.user=null;state.csrf=null;renderLogin();const err=new Error('Your session expired. Please log in again.');err.status=401;throw err}
  const type=res.headers.get('content-type')||'';const data=type.includes('application/json')?await res.json():await res.text();
- if(!res.ok)throw new Error(data?.detail||'Request failed ('+res.status+')');return data;
+ if(!res.ok){const err=new Error(data?.detail||([502,503,504].includes(res.status)?'Server is temporarily unavailable. Please try again shortly.':'Request failed ('+res.status+')'));err.status=res.status;throw err}return data;
 }
 function field(label,name,type='text',value='',extra=''){return `<div class="field"><label for="${esc(name)}">${esc(label)}</label><input id="${esc(name)}" name="${esc(name)}" type="${type}" value="${esc(value)}" ${extra}></div>`}
 function selectField(label,name,options,value=''){return `<div class="field"><label for="${esc(name)}">${esc(label)}</label><select id="${esc(name)}" name="${esc(name)}">${options.map(o=>`<option value="${esc(o)}" ${o===value?'selected':''}>${esc(o)}</option>`).join('')}</select></div>`}
@@ -41,7 +41,17 @@ function renderLogin(setup=false){
  else $('#login-form').addEventListener('submit',async e=>{e.preventDefault();const d=formValues(e.currentTarget);try{const r=await api('/api/login',{method:'POST',body:{username:d.username,password:d.password}});state.csrf=r.csrf;await loadIdentity();await bootWorkspace()}catch(err){toast(err.message)}});
 }
 async function loadIdentity(){const m=await api('/api/me');state.user=m.user;state.csrf=m.csrf;state.permissions=m.permissions}
-async function init(){try{const s=await api('/api/status');if(s.setup_required){renderLogin(true);return}await loadIdentity();await bootWorkspace()}catch(e){renderLogin(false)}}
+async function init(){
+ try{
+  const s=await api('/api/status');
+  if(s.setup_required){renderLogin(true);return}
+  await loadIdentity();await bootWorkspace()
+ }catch(e){
+  if(e.status===401){renderLogin(false);return}
+  $('#app').innerHTML=`<main class="login-screen"><section class="card login-card"><h1>Temporarily unavailable</h1><p>The server may be starting or reconnecting to the database. Please check your connection and try again.</p><button class="btn primary" id="retry-start">Retry connection</button><p class="muted small-text">${esc(e.message)}</p></section></main>`;
+  $('#retry-start').addEventListener('click',()=>{ $('#app').innerHTML='<div class="boot">IDA Research EDC <span>Connecting…</span></div>';init() })
+ }
+}
 async function bootWorkspace(){document.documentElement.className=state.theme;await Promise.all([loadParticipants(),loadSettings(),loadProtocol()]);renderApp()}
 async function loadParticipants(){state.participants=await api('/api/participants')}
 async function loadSettings(){try{state.settings=await api('/api/settings')}catch{}}
@@ -225,5 +235,5 @@ function bindPageEvents(){
  const pwf=$('#password-form');if(pwf)submitForm('#password-form',async e=>{const v=formValues(e.currentTarget);await api('/api/change-password',{method:'POST',body:v});state.user=null;state.csrf=null;renderLogin(false);toast('Password changed. Sign in again.')});
 }
 
-if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}))}
+if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js',{updateViaCache:'none'}).then(reg=>reg.update()).catch(()=>{}))}
 init();
