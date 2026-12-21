@@ -26,10 +26,10 @@ class ParticipantManagementTests(unittest.TestCase):
         with TestClient(app) as client:
             status = client.get("/api/status")
             self.assertEqual(status.status_code, 200)
-            self.assertEqual(status.json()["version"], "1.2.1")
+            self.assertEqual(status.json()["version"], "1.2.2")
             self.assertEqual(status.headers["cache-control"], "no-store")
             page = client.get("/")
-            self.assertIn("app.js?v=1.2.1", page.text)
+            self.assertIn("app.js?v=1.2.2", page.text)
             for path in ("/", "/static/app.js", "/static/styles.css", "/sw.js"):
                 self.assertIn("no-cache", client.get(path).headers["cache-control"])
             from app.main import DatabaseUnavailable
@@ -86,6 +86,7 @@ class ParticipantManagementTests(unittest.TestCase):
             self.assertEqual(client.get("/api/report.pdf").status_code,200)
             self.assertEqual(client.get("/api/report.docx").status_code,200)
             self.assertEqual(client.get("/api/export.xlsx").status_code,200)
+            self.assertEqual(client.get("/api/backup.json").json()["participants"][0]["archived"],1)
             # Confirm all linked data are still in storage.
             with connect() as con:
                 self.assertEqual(con.execute("SELECT archived FROM participants WHERE id=?",(pid,)).fetchone()["archived"],1)

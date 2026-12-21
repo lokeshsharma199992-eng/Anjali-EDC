@@ -7,19 +7,13 @@ from fastapi import FastAPI, Request, Response, HTTPException, Depends, UploadFi
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-from docx import Document
 from .db import connect, init_db, warm_db, close_db, DatabaseUnavailable, ROOT, INSTANCE
 from .security import password_hash, verify_password, token_hash, now_iso, expiry_iso, encrypt_text, decrypt_text, encrypt_bytes, decrypt_bytes
 from .storage import ensure_storage_bucket, upload_encrypted_document, download_encrypted_document
 
 APP_TITLE = "IDA Research EDC"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
+SERVERLESS = os.environ.get("IDA_EDC_SERVERLESS") == "1"
 DOCS_DIR = Path(os.environ.get("IDA_EDC_DOCS_DIR", INSTANCE / "documents")).expanduser()
 DOCS_DIR.mkdir(parents=True, exist_ok=True)
 ROLES = ["Super Admin", "Principal Investigator", "Research Coordinator", "Data Entry Researcher", "Statistician", "Auditor"]
@@ -125,6 +119,7 @@ def get_assessment_rows(con, participant_id=None):
 @app.middleware("http")
 async def security_headers(request:Request, call_next):
     response=await call_next(request)
+    response.headers["X-Robots-Tag"]="noindex, nofollow, noarchive"
     response.headers["X-Content-Type-Options"]="nosniff"
     response.headers["X-Frame-Options"]="DENY"
     response.headers["Referrer-Policy"]="same-origin"
@@ -143,6 +138,10 @@ async def database_unavailable(request: Request, exc: DatabaseUnavailable):
 
 @app.on_event("startup")
 def startup():
+    if SERVERLESS:
+        # Use existing tables and the existing private bucket. Never run DDL
+        # or administrative storage requests on each function cold start.
+        return
     warm_db()
     init_db()
     ensure_storage_bucket()
@@ -161,10 +160,15 @@ def home(): return FileResponse(ROOT / "static" / "index.html")
 @app.get("/api/status")
 def status():
     with connect() as con: existing=con.execute("SELECT 1 AS present FROM users LIMIT 1").fetchone()
-    return {"setup_required":existing is None,"app":APP_TITLE,"version":APP_VERSION}
+    if SERVERLESS and existing is None:
+        raise HTTPException(503, "Existing study workspace not found. Check the database configuration.")
+    return {"setup_required":existing is None,"app":APP_TITLE,"version":APP_VERSION,
+            "chunked_uploads":SERVERLESS}
 
 @app.post("/api/setup")
 def setup(data: SetupIn, request: Request, response: Response):
+    if SERVERLESS:
+        raise HTTPException(403, "Initial setup is disabled on this deployment")
     with connect() as con:
         if con.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]: raise HTTPException(409,"Initial setup has already been completed")
         username=data.username.strip().lower()
@@ -705,7 +709,7 @@ def _build_export_sheets(data):
             "Status code":r.get("status_code"),"Status description":DRP_OPTIONS["status"].get(r.get("status_code")),"Notes":r.get("notes"),"Created at":r.get("created_at")})
 
     query_rows = [{"Study ID":r.get("study_id") or "(No participant linked)","Query ID":r.get("id"),"Query":r.get("query_text"),"Status":r.get("status"),"Response":r.get("response"),"Created by username":r.get("created_by_username"),"Assigned to username":r.get("assigned_to_username"),"Created at":r.get("created_at"),"Updated at":r.get("updated_at")} for r in queries]
-    document_rows = [{"Study ID":r.get("study_id"),"Document record ID":r.get("id"),"Document label":f"Document {r.get('id')}","Document type":r.get("document_type"),"Content type":r.get("content_type"),"Size (bytes)":r.get("size_bytes"),"Uploaded at":r.get("created_at"),"Note":"File content remains separately encrypted in the local document store; direct original filename omitted from de-identified export."} for r in documents]
+    document_rows = [{"Study ID":r.get("study_id"),"Document record ID":r.get("id"),"Document label":f"Document {r.get('id')}","Document type":r.get("document_type"),"Content type":r.get("content_type"),"Size (bytes)":r.get("size_bytes"),"Uploaded at":r.get("created_at"),"Note":"File content remains separately encrypted in the private document store; direct original filename omitted from de-identified export."} for r in documents]
     audit_export_rows = []
     for r in audit_rows:
         details = _json_obj(r.get("details_json"))
@@ -806,6 +810,7 @@ def _make_csv_bundle(sheets):
     return buff
 
 def _write_excel_sheet(ws, rows, headers=None):
+    from openpyxl.styles import Font, PatternFill, Alignment
     if headers is None:
         headers=[]
         for row in rows:
@@ -847,6 +852,7 @@ def export_csv_bundle(user=Depends(require_perm("export"))):
 
 @app.get("/api/export.xlsx")
 def export_xlsx(user=Depends(require_perm("export"))):
+    from openpyxl import Workbook
     audit(user["id"],"DATA_EXPORTED","export","xlsx",{"deidentified":True})
     sheets=_build_export_sheets(_fetch_export_data())
     book=Workbook(); book.remove(book.active)
@@ -858,6 +864,10 @@ def export_xlsx(user=Depends(require_perm("export"))):
 
 @app.get("/api/report.pdf")
 def report_pdf(user=Depends(require_perm("export"))):
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
     with connect() as con:
         total=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0").fetchone()["n"]
         eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND archived=0 AND withdrawn=0").fetchone()["n"]
@@ -878,13 +888,14 @@ def report_pdf(user=Depends(require_perm("export"))):
     story.append(Paragraph("Assessment categories",styles["Heading2"]))
     at=[["Assessment","Category","Records"]]+[[str(r["assessment_type"]),str(r["category"] or "Not classified"),str(r["n"])] for r in assessment]
     t=Table(at,colWidths=[190,210,70]);t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#DDEFEA")),("GRID",(0,0),(-1,-1),.4,colors.lightgrey),("PADDING",(0,0),(-1,-1),6)]));story.append(t);story.append(Spacer(1,12))
-    story.append(Paragraph("This report is generated from the records saved in this local EDC database. It is descriptive and is not a substitute for a validated statistical analysis. MARS-5 scoring, OISEM-P total-score cutoffs and follow-up schedule remain pending PI confirmation.",styles["Italic"]))
+    story.append(Paragraph("This report is generated from the records saved in the study database. It is descriptive and is not a substitute for a validated statistical analysis. MARS-5 scoring, OISEM-P total-score cutoffs and follow-up schedule remain pending PI confirmation.",styles["Italic"]))
     doc.build(story); output.seek(0)
     audit(user["id"],"REPORT_EXPORTED","report","pdf")
     return StreamingResponse(output,media_type="application/pdf",headers={"Content-Disposition":"attachment; filename=ida-study-summary.pdf"})
 
 @app.get("/api/report.docx")
 def report_docx(user=Depends(require_perm("export"))):
+    from docx import Document
     with connect() as con:
         total=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0").fetchone()["n"]
         eligible=con.execute("SELECT COUNT(*) n FROM participants WHERE screening_status='Eligible' AND archived=0 AND withdrawn=0").fetchone()["n"]
@@ -911,7 +922,7 @@ def report_docx(user=Depends(require_perm("export"))):
     for r in assessment:
         cells=table.add_row().cells
         for c,v in zip(cells,[r["assessment_type"],r["category"] or "Not classified",str(r["n"])]):c.text=str(v)
-    doc.add_paragraph("This report contains descriptive summaries from the saved local database. Inferential analysis is not included. MARS-5 scoring, OISEM-P total-score cutoffs and follow-up schedule remain pending PI confirmation.")
+    doc.add_paragraph("This report contains descriptive summaries from the study database. Inferential analysis is not included. MARS-5 scoring, OISEM-P total-score cutoffs and follow-up schedule remain pending PI confirmation.")
     out=io.BytesIO();doc.save(out);out.seek(0);audit(user["id"],"REPORT_EXPORTED","report","docx")
     return StreamingResponse(out,media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",headers={"Content-Disposition":"attachment; filename=ida-study-summary.docx"})
 
@@ -922,7 +933,9 @@ def backup(user=Depends(require_perm("backup"))):
         for table in ("users","participants","visits","symptom_entries","assessments","drps","participant_documents","data_queries","audit_log","app_settings"):
             data[table]=[dict(r) for r in con.execute(f"SELECT * FROM {table}").fetchall()]
     audit(user["id"],"BACKUP_EXPORTED","database","all")
-    return JSONResponse(data,headers={"Content-Disposition":"attachment; filename=ida-edc-backup.json"})
+    payload = json.dumps(data, ensure_ascii=False, separators=(",",":")).encode()
+    return StreamingResponse((payload[i:i+65536] for i in range(0,len(payload),65536)), media_type="application/json",
+                             headers={"Content-Disposition":"attachment; filename=ida-edc-backup.json"})
 
 @app.get("/api/settings")
 def get_settings(user=Depends(require_user)):
@@ -944,25 +957,51 @@ def save_settings(request:Request,data:dict,user=Depends(check_csrf)):
 def protocol_options(): return {"symptoms":SYMPTOMS,"drp":DRP_OPTIONS,"roles":ROLES,"naranjo_questions":[
 "Are there previous conclusive reports on this reaction?","Did the adverse event appear after the suspected drug was administered?","Did the adverse reaction improve when the drug was discontinued or a specific antagonist was administered?","Did the adverse reaction reappear when the drug was readministered?","Are there alternative causes other than the drug?","Did the reaction reappear when a placebo was given?","Was the drug detected in blood or other fluids in concentrations known to be toxic?","Was the reaction more severe when the dose was increased, or less severe when the dose was decreased?","Did the patient have a similar reaction to the same or similar drugs in any previous exposure?","Was the adverse event confirmed by objective evidence?"],"hartwig_levels":{"1":"No change to therapy","2":"Withhold, discontinue or change oral iron preparation; no additional treatment","3":"Additional treatment without prolonged stay","4a":"Treatment and hospital stay increased by at least one day","4b":"Side effects responsible for hospital admission","5":"Intensive medical care","6":"Permanent harm","7":"Contributed to death"},"marsu":"MARS-5 wording and scoring must be provided/approved by PI before scoring is enabled."}
 
-@app.post("/api/participants/{pid}/documents")
-async def upload_document(pid:int,request:Request,document_type:str="Other",file:UploadFile=File(...),user=Depends(check_csrf)):
+def _check_document_write(user, pid):
     if "write" not in ROLE_PERMS[user["role"]]: raise HTTPException(403,"Read-only role")
     ensure_access(user,pid,True)
-    allowed={"application/pdf","image/png","image/jpeg"}
-    if file.content_type not in allowed: raise HTTPException(415,"Only PDF, PNG or JPEG documents are accepted")
-    raw=await file.read(10*1024*1024+1)
+
+
+def _private_bucket():
+    from .storage import check_private_bucket
+    try:
+        check_private_bucket()
+    except Exception:
+        raise HTTPException(503, "Private study storage is not available.") from None
+
+
+def _save_document(pid, user, document_type, filename, content_type, raw):
+    if SERVERLESS:
+        _private_bucket()
+    if content_type not in {"application/pdf","image/png","image/jpeg"}:
+        raise HTTPException(415,"Only PDF, PNG or JPEG documents are accepted")
     if len(raw)>10*1024*1024: raise HTTPException(413,"Maximum document size is 10 MB")
     if not raw: raise HTTPException(422,"Empty document")
     signatures={"application/pdf":raw.startswith(b"%PDF-"),"image/png":raw.startswith(b"\x89PNG\r\n\x1a\n"),"image/jpeg":raw.startswith(b"\xff\xd8\xff")}
-    if not signatures.get(file.content_type,False): raise HTTPException(415,"Uploaded file content does not match the declared PDF/PNG/JPEG type")
-    safe_name=Path((file.filename or "document").replace("\\","/")).name[:180].replace("\r","").replace("\n","")
+    if not signatures.get(content_type,False): raise HTTPException(415,"Uploaded file content does not match the declared PDF/PNG/JPEG type")
+    safe_name=Path((filename or "document").replace("\\","/")).name[:180].replace("\r","").replace("\n","")
     stored=secrets.token_hex(20)+".enc"
     encrypted = encrypt_bytes(raw)
-    upload_encrypted_document(stored, encrypted, DOCS_DIR/stored)
+    try:
+        upload_encrypted_document(stored, encrypted, DOCS_DIR/stored)
+    except Exception:
+        raise HTTPException(503, "Document storage unavailable. Please retry later.") from None
     with connect() as con:
-        cur=con.execute("INSERT INTO participant_documents(participant_id,document_type,original_name,stored_name,content_type,size_bytes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",(pid,document_type[:60],safe_name,stored,file.content_type,len(raw),user["id"],now_iso()))
+        cur=con.execute("INSERT INTO participant_documents(participant_id,document_type,original_name,stored_name,content_type,size_bytes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)",(pid,document_type[:60],safe_name,stored,content_type,len(raw),user["id"],now_iso()))
     audit(user["id"],"DOCUMENT_UPLOADED","document",cur.lastrowid,{"participant_id":pid,"document_type":document_type,"size_bytes":len(raw)})
     return {"id":cur.lastrowid,"document_type":document_type,"filename":safe_name,"size_bytes":len(raw),"ok":True}
+
+@app.post("/api/participants/{pid}/documents")
+def upload_document(pid:int,request:Request,document_type:str="Other",file:UploadFile=File(...),user=Depends(check_csrf)):
+    _check_document_write(user,pid)
+    return _save_document(pid, user, document_type, file.filename, file.content_type,
+                          file.file.read(10*1024*1024+1))
+
+
+if SERVERLESS:
+    from .large_uploads import register
+    register(app, check_csrf, _check_document_write, _save_document, _private_bucket)
+
 
 @app.get("/api/participants/{pid}/documents")
 def list_documents(pid:int,user=Depends(require_user)):
@@ -980,7 +1019,7 @@ def download_document(docid:int,user=Depends(require_user)):
     try: raw=decrypt_bytes(download_encrypted_document(row["stored_name"], DOCS_DIR/row["stored_name"]))
     except Exception: raise HTTPException(500,"Document could not be decrypted; verify the installation key")
     audit(user["id"],"DOCUMENT_DOWNLOADED","document",docid)
-    return StreamingResponse(io.BytesIO(raw),media_type=row["content_type"],headers={"Content-Disposition":f'attachment; filename="{row["original_name"].replace(chr(34), "")}"'})
+    return StreamingResponse((raw[i:i+65536] for i in range(0,len(raw),65536)),media_type=row["content_type"],headers={"Content-Disposition":f'attachment; filename="{row["original_name"].replace(chr(34), "")}"'})
 
 @app.post("/api/change-password")
 def change_password(request:Request,data:dict,user=Depends(check_csrf)):

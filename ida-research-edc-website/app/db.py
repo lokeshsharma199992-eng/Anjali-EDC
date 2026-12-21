@@ -8,12 +8,17 @@ from threading import Lock
 from contextlib import contextmanager
 from typing import Any
 
+if os.getenv("VERCEL_ENV") and os.getenv("IDA_EDC_SERVERLESS") != "1":
+    raise RuntimeError("Use the configured Vercel entrypoint.")
+
 ROOT = Path(__file__).resolve().parent.parent
 INSTANCE = Path(os.environ.get("IDA_EDC_DATA_DIR", ROOT / "instance")).expanduser()
 INSTANCE.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.environ.get("IDA_EDC_DB", INSTANCE / "ida_edc.sqlite3")).expanduser()
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if os.getenv("IDA_EDC_SERVERLESS") == "1" and not DATABASE_URL:
+    raise RuntimeError("Serverless operation requires PostgreSQL.")
 
 SCHEMA = r"""
 PRAGMA foreign_keys=ON;
@@ -173,7 +178,8 @@ def _postgres_pool():
                 conninfo=DATABASE_URL,
                 kwargs={"row_factory": dict_row, "connect_timeout": 5,
                         "sslmode": "require", "prepare_threshold": None},
-                min_size=1, max_size=4, timeout=4, max_waiting=24,
+                min_size=0 if os.getenv("IDA_EDC_SERVERLESS") == "1" else 1,
+                max_size=4, timeout=8, max_waiting=24,
                 max_idle=120, max_lifetime=1800,
                 check=ConnectionPool.check_connection,
                 open=False,
