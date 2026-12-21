@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 from pathlib import Path
+from threading import Lock
 from contextlib import contextmanager
 from typing import Any
 
@@ -151,28 +152,64 @@ class _PgConnection:
             self.execute(statement)
 
 
-def _open_postgres():
-    try:
-        import psycopg
-        from psycopg.rows import dict_row
-    except ImportError as exc:  # pragma: no cover - deployment configuration error
-        raise RuntimeError("PostgreSQL mode requires psycopg[binary]. Install the app requirements.") from exc
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=20, sslmode="require")
+class DatabaseUnavailable(Exception):
+    """A transient database connectivity or pool-capacity failure."""
+
+
+_pg_pool = None
+_pg_pool_lock = Lock()
+
+
+def _postgres_pool():
+    global _pg_pool
+    with _pg_pool_lock:
+        if _pg_pool is None:
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+
+            # Keep a small number of reusable connections to the existing Supabase
+            # endpoint. Use checkout checks so stale sockets are replaced.
+            pool = ConnectionPool(
+                conninfo=DATABASE_URL,
+                kwargs={"row_factory": dict_row, "connect_timeout": 5,
+                        "sslmode": "require", "prepare_threshold": None},
+                min_size=1, max_size=4, timeout=4, max_waiting=24,
+                max_idle=120, max_lifetime=1800,
+                check=ConnectionPool.check_connection,
+                open=False,
+            )
+            pool.open()
+            _pg_pool = pool
+        return _pg_pool
+
+
+def warm_db():
+    if DATABASE_URL:
+        # The startup migration needs a usable connection before serving traffic.
+        _postgres_pool().wait(timeout=20)
+
+
+def close_db():
+    global _pg_pool
+    with _pg_pool_lock:
+        if _pg_pool is not None:
+            _pg_pool.close()
+            _pg_pool = None
 
 
 @contextmanager
 def connect():
     if DATABASE_URL:
-        raw = _open_postgres()
-        con = _PgConnection(raw)
+        from psycopg import OperationalError, InterfaceError
+        from psycopg_pool import PoolTimeout, TooManyRequests, PoolClosed
+
         try:
-            yield con
-            raw.commit()
-        except Exception:
-            raw.rollback()
-            raise
-        finally:
-            raw.close()
+            # The context commits on success, rolls back on exceptions and returns
+            # (or discards) the connection. Never retry a write automatically.
+            with _postgres_pool().connection() as raw:
+                yield _PgConnection(raw)
+        except (OperationalError, InterfaceError, PoolTimeout, TooManyRequests, PoolClosed) as exc:
+            raise DatabaseUnavailable("Database temporarily unavailable") from exc
     else:
         con = sqlite3.connect(DB_PATH, timeout=30)
         con.row_factory = sqlite3.Row
