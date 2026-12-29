@@ -6,6 +6,10 @@ A locally hosted, responsive Electronic Data Capture (EDC) website preconfigured
 
 Study site in protocol: Maa Hospital, Kalol, Gujarat. Configured sample target: 96 (the discrepancy within the protocol's finite-population calculation is flagged for PI confirmation).
 
+## Dashboard and participant updates in 1.3
+
+The [user guide](docs/USER-GUIDE.md) explains patient ID corrections, automatic queries, dashboard counts and the Graphs worksheet. Education, occupation and adherence are retired from data entry and research outputs. Historical values stay in storage.
+
 ## Quick start on Windows
 
 1. Install Python 3.11 or newer from [python.org](https://www.python.org/downloads/). During setup, select **Add Python to PATH**.
@@ -36,7 +40,7 @@ Open `http://127.0.0.1:8000` and complete the first-run Super Admin setup.
 - Password hashing (PBKDF2-HMAC-SHA256), server-side sessions, CSRF tokens and login throttling.
 - Backend-enforced roles: Super Admin, Principal Investigator, Research Coordinator, Data Entry Researcher, Statistician and Auditor.
 - User creation, role changes, account activation/deactivation, password reset by Super Admin, and self-service password change.
-- Participant registration with sequential study IDs, screening status and consent status validation.
+- Participant registration with editable unique study IDs, screening status and consent status validation.
 - Edit active participant records directly from the Participants list or record header; the form pre-fills existing CRF values and records a correction reason. Only roles with write access can edit.
 - Super Admin and Principal Investigator can remove erroneous entries from active lists, analytics and research exports, with confirmation and a required reason. Removed records and linked documents are retained in the database and can be restored from Removed participants. This is separate from protocol withdrawal; no permanent deletion is performed.
 - Annexure C CRF sections: demographics/vitals, admission date, weight/BMI, obstetric GPA, gestational age, baseline Hb, ferritin/TIBC, oral iron details, initiation date, concomitant medicines, and Annexure C DRP presence checklist.
@@ -45,7 +49,7 @@ Open `http://127.0.0.1:8000` and complete the first-run Super Admin setup.
 - OISEM-P: seven items, 0–3 each, auto-summed 0–21; no invented total-score severity categories.
 - Naranjo: all 10 Annexure D questions, protocol item scoring and automatic standard causality category.
 - Hartwig & Siegel severity levels 1, 2, 3, 4a, 4b, 5, 6 and 7; Mild 1–2, Moderate 3–4b and Severe 5–7.
-- Annexure D DRP classification (P1–P4, C1–C3, I1–I3, A1–A3, S1–S4).
+- Annexure D DRP classification (P1–P3, C1–C3, I1–I3, A1–A3, S1–S4).
 - Participant documents (PDF, PNG, JPEG up to 10 MB) encrypted at rest using a locally generated Fernet key.
 - Data queries and an append-only application audit log.
 - Dashboard and descriptive analytics calculated from saved database records.
@@ -58,7 +62,6 @@ Open `http://127.0.0.1:8000` and complete the first-run Super Admin setup.
 
 ## Important protocol items intentionally not guessed
 
-- **MARS-5:** the supplied protocol identifies the scale but deployment copy did not provide enough approved questionnaire/scoring detail to implement scoring. It remains pending PI confirmation.
 - **OISEM-P cutoffs:** protocol lists total range 0–21 but does not provide validated total-score severity cutoffs. The application only calculates the sum and does not label mild/moderate/severe.
 - **Follow-up intervals:** PIS describes daily symptom tracking and routine antenatal visits but does not specify a fixed interval. The application allows visits to be entered, but does not invent a schedule.
 - **Sample size:** protocol's final target is 96, while its finite-population calculation reports a core adjusted requirement of 86. The application uses 96 as the provisional configured target and flags PI reconciliation.
@@ -79,13 +82,14 @@ Sign in as Super Admin → Data Export → JSON backup, or download the XLSX/CSV
 
 ## Current analysis scope
 
-The Analytics page currently provides database-derived descriptive summaries. Inferential tests (Chi-square, Fisher exact, t-test, Mann–Whitney U and logistic regression) are not implemented in this standalone release. They should be added only with a PI-approved analysis plan, variable coding and assumption checks. The MARS-5 scoring and OISEM-P total-score cutoffs remain disabled as described above.
 
 ## Development and tests
 
 ```bash
 python -m py_compile app/*.py
 python -m unittest discover -s tests -v
+node tests/test_participant_ui.cjs
+node tests/test_dashboard_ui.cjs
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 

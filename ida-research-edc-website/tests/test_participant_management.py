@@ -26,10 +26,10 @@ class ParticipantManagementTests(unittest.TestCase):
         with TestClient(app) as client:
             status = client.get("/api/status")
             self.assertEqual(status.status_code, 200)
-            self.assertEqual(status.json()["version"], "1.2.1")
+            self.assertEqual(status.json()["version"], "1.3.0")
             self.assertEqual(status.headers["cache-control"], "no-store")
             page = client.get("/")
-            self.assertIn("app.js?v=1.2.1", page.text)
+            self.assertIn("app.js?v=1.3.0", page.text)
             for path in ("/", "/static/app.js", "/static/styles.css", "/sw.js"):
                 self.assertIn("no-cache", client.get(path).headers["cache-control"])
             from app.main import DatabaseUnavailable

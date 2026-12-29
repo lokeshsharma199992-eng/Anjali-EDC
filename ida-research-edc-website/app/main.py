@@ -14,12 +14,16 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
 from docx import Document
+from contextlib import contextmanager
+from .quality import check_participant, check_visit, check_date, study_code, visible_fields, preserve_retired
+from .insights import load_dashboard, summarize, target_size
+from .charts import add_dashboard
 from .db import connect, init_db, warm_db, close_db, DatabaseUnavailable, ROOT, INSTANCE
 from .security import password_hash, verify_password, token_hash, now_iso, expiry_iso, encrypt_text, decrypt_text, encrypt_bytes, decrypt_bytes
 from .storage import ensure_storage_bucket, upload_encrypted_document, download_encrypted_document
 
 APP_TITLE = "IDA Research EDC"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 DOCS_DIR = Path(os.environ.get("IDA_EDC_DOCS_DIR", INSTANCE / "documents")).expanduser()
 DOCS_DIR.mkdir(parents=True, exist_ok=True)
 ROLES = ["Super Admin", "Principal Investigator", "Research Coordinator", "Data Entry Researcher", "Statistician", "Auditor"]
@@ -34,7 +38,7 @@ ROLE_PERMS = {
 SYMPTOMS = ["Nausea", "Vomiting", "Constipation", "Diarrhea", "Epigastric pain / heartburn", "Abdominal cramps / stomach pain", "Metallic taste"]
 NARANJO = [(1,0),(2,-1),(1,0),(2,-1),(-1,2),(-1,1),(1,0),(1,0),(1,0),(1,0)]
 DRP_OPTIONS = {
- "problem": {"P1":"Upper Gastrointestinal", "P2":"Lower Gastrointestinal", "P3":"Systemic/Other", "P4":"Adherence Issue"},
+ "problem": {"P1":"Upper Gastrointestinal", "P2":"Lower Gastrointestinal", "P3":"Systemic/Other"},
  "cause": {"C1":"Drug/Formulation Selection", "C2":"Drug Use Process", "C3":"Information/Patient Related"},
  "intervention": {"I1":"At Prescriber Level", "I2":"At Patient Level (Counseling)", "I3":"At Drug Level"},
  "acceptance": {"A1":"Accepted", "A2":"Partially Accepted", "A3":"Not Accepted"},
@@ -49,6 +53,7 @@ class LoginIn(BaseModel): username: str; password: str
 class UserIn(BaseModel): username: str = Field(min_length=3,max_length=40); full_name: str=Field(min_length=2,max_length=100); role: str; password: str=Field(min_length=12,max_length=200)
 class UserUpdate(BaseModel): full_name: str|None=None; role: str|None=None; active: bool|None=None; password: str|None=None
 class ParticipantIn(BaseModel):
+ study_id: str|None=None
  age: int=Field(ge=18); trimester: str; screening_status: str="Pending"; consent_status: str="Pending"
  hospital_code: str=""; demographics: dict[str,Any]=Field(default_factory=dict); obstetric: dict[str,Any]=Field(default_factory=dict); clinical: dict[str,Any]=Field(default_factory=dict)
 class VisitIn(BaseModel):
@@ -107,14 +112,45 @@ def ensure_access(user, participant_id, write=False):
 def jdump(v): return json.dumps(v,ensure_ascii=False,separators=(",",":"))
 def participant_out(row, user):
     p=dict(row); p["demographics"]=json.loads(p.pop("demographics_json") or "{}"); p["obstetric"]=json.loads(p.pop("obstetric_json") or "{}"); p["clinical"]=json.loads(p.pop("clinical_json") or "{}")
+    for group in ("demographics","clinical","obstetric"):
+        p[group] = visible_fields(p[group])
     if user["role"] in ("Super Admin","Principal Investigator","Research Coordinator"):
         p["hospital_code"]=decrypt_text(p.pop("hospital_code_enc",None))
     else: p.pop("hospital_code_enc",None)
     return p
 
 def validate_date(value):
-    try: date.fromisoformat(value)
-    except Exception: raise HTTPException(422,"Date must use YYYY-MM-DD")
+    check_date(value)
+
+
+@contextmanager
+def participant_transaction():
+    """The unique constraint also protects simultaneous requests for the same ID."""
+    import sqlite3
+    try:
+        with connect() as con:
+            yield con
+    except Exception as exc:
+        if ((isinstance(exc, sqlite3.IntegrityError) and "participants.study_id" in str(exc))
+                or getattr(exc, "sqlstate", None) == "23505"):
+            raise HTTPException(409, "That study ID is already in use. Choose a different number.") from exc
+        raise
+
+
+def raise_queries(con, pid, issues, user):
+    messages = []
+    for issue in issues:
+        text = "[Auto] " + issue
+        if con.execute("SELECT id FROM data_queries WHERE participant_id=? AND query_text=? AND status NOT IN ('Resolved','Closed')",
+                       (pid, text)).fetchone():
+            continue
+        ts = now_iso()
+        qid = con.execute("INSERT INTO data_queries(participant_id,query_text,created_by,created_at,updated_at) VALUES(?,?,?,?,?)",
+                          (pid, text, user["id"], ts, ts)).lastrowid
+        _audit_in_transaction(con, user["id"], "AUTO_QUERY_CREATED", "query", qid, {"participant_id": pid})
+        messages.append(issue)
+    return messages
+
 
 def get_assessment_rows(con, participant_id=None):
     q="SELECT * FROM assessments"; args=()
@@ -132,7 +168,7 @@ async def security_headers(request:Request, call_next):
     response.headers["Content-Security-Policy"]="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"]="no-store"
-    elif request.url.path == "/" or request.url.path in ("/static/index.html","/static/app.js","/static/styles.css","/sw.js"):
+    elif request.url.path == "/" or request.url.path in ("/static/index.html","/static/app.js","/static/dashboard.js","/static/entry-checks.js","/static/styles.css","/sw.js"):
         response.headers["Cache-Control"]="no-cache, must-revalidate"
     return response
 
@@ -275,6 +311,11 @@ def create_participant(data:ParticipantIn,request:Request,user=Depends(check_csr
     if data.trimester not in ("1st","2nd","3rd"): raise HTTPException(422,"Trimester must be 1st, 2nd or 3rd")
     if data.screening_status not in ("Pending","Eligible","Not eligible","Screening failure"): raise HTTPException(422,"Invalid screening status")
     if data.consent_status not in ("Pending","Obtained","Refused","Withdrawn"): raise HTTPException(422,"Invalid consent status")
+    if data.consent_status == "Withdrawn":
+        raise HTTPException(422, "Use Record withdrawal for an existing participant.")
+    data.demographics, data.obstetric, data.clinical = map(visible_fields, (data.demographics, data.obstetric, data.clinical))
+    issues = check_participant(data.age, data.demographics, data.obstetric, data.clinical, data.consent_status)
+    requested = study_code(data.study_id) if data.study_id else None
     if data.screening_status=="Eligible":
         if data.consent_status!="Obtained": raise HTTPException(422,"Eligible participant cannot be enrolled without verified consent")
         checklist=data.clinical.get("screening_eligibility",{})
@@ -283,12 +324,22 @@ def create_participant(data:ParticipantIn,request:Request,user=Depends(check_csr
         if any(checklist.get(k) is not True for k in required): raise HTTPException(422,"Eligibility checklist incomplete: confirm IDA diagnosis, oral iron duration and pregnancy/oral iron status")
         if any(checklist.get(k) is True for k in exclusions): raise HTTPException(422,"Participant has a protocol exclusion criterion; cannot mark Eligible")
     ts=now_iso(); hospital=encrypt_text(data.hospital_code.strip())
-    with connect() as con:
-        cur=con.execute("INSERT INTO participants(study_id,age,trimester,screening_status,consent_status,hospital_code_enc,demographics_json,obstetric_json,clinical_json,created_by,created_at,updated_at) VALUES('PENDING',?,?,?,?,?,?,?,?,?,?,?)",(data.age,data.trimester,data.screening_status,data.consent_status,hospital,jdump(data.demographics),jdump(data.obstetric),jdump(data.clinical),user["id"],ts,ts))
-        pid=cur.lastrowid; sid=f"IDA-{pid:04d}"; con.execute("UPDATE participants SET study_id=? WHERE id=?",(sid,pid))
+    with participant_transaction() as con:
+        cur=con.execute("INSERT INTO participants(study_id,age,trimester,screening_status,consent_status,hospital_code_enc,demographics_json,obstetric_json,clinical_json,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (requested or "NEW-"+secrets.token_hex(12),data.age,data.trimester,data.screening_status,data.consent_status,hospital,jdump(data.demographics),jdump(data.obstetric),jdump(data.clinical),user["id"],ts,ts))
+        pid = cur.lastrowid
+        sid = requested
+        if not sid:
+            # Manual numbers may have already reserved a future sequence number.
+            number = pid
+            while con.execute("SELECT id FROM participants WHERE study_id=?", (f"IDA-{number:04d}",)).fetchone():
+                number += 1
+            sid = f"IDA-{number:04d}"
+            con.execute("UPDATE participants SET study_id=? WHERE id=?", (sid, pid))
         row=con.execute("SELECT * FROM participants WHERE id=?",(pid,)).fetchone()
-    audit(user["id"],"PARTICIPANT_CREATED","participant",pid,{"study_id":sid,"screening_status":data.screening_status,"consent_status":data.consent_status},request.client.host if request.client else "")
-    return participant_out(row,user)
+        _audit_in_transaction(con,user["id"],"PARTICIPANT_CREATED","participant",pid,{"study_id":sid,"screening_status":data.screening_status,"consent_status":data.consent_status},request.client.host if request.client else "")
+        raised = raise_queries(con, pid, issues, user)
+    return {**participant_out(row,user), "auto_queries": raised}
 
 @app.get("/api/participants/{pid}")
 def get_participant(pid:int,user=Depends(require_user)):
@@ -298,7 +349,7 @@ def get_participant(pid:int,user=Depends(require_user)):
         p["visits"]=[dict(x) for x in con.execute("SELECT * FROM visits WHERE participant_id=? ORDER BY visit_date DESC,id DESC",(pid,)).fetchall()]
         p["symptoms"]=[dict(x) for x in con.execute("SELECT * FROM symptom_entries WHERE participant_id=? ORDER BY entry_date DESC,id DESC",(pid,)).fetchall()]
         p["assessments"]=get_assessment_rows(con,pid)
-        p["drps"]=[dict(x) for x in con.execute("SELECT * FROM drps WHERE participant_id=? ORDER BY assessment_date DESC,id DESC",(pid,)).fetchall()]
+        p["drps"]=[dict(x) for x in con.execute("SELECT * FROM drps WHERE participant_id=? AND problem_code!='P4' ORDER BY assessment_date DESC,id DESC",(pid,)).fetchall()]
     return p
 
 @app.patch("/api/participants/{pid}")
@@ -307,7 +358,7 @@ def update_participant(pid:int,data:dict,request:Request,user=Depends(check_csrf
     expected_updated_at=data.pop("expected_updated_at",None)
     correction_reason=data.pop("correction_reason","")
     if not isinstance(correction_reason,str) or len(correction_reason)>500: raise HTTPException(422,"Invalid correction reason")
-    allowed={"age","trimester","screening_status","consent_status","demographics","obstetric","clinical","hospital_code","withdrawn"}
+    allowed={"study_id","age","trimester","screening_status","consent_status","demographics","obstetric","clinical","hospital_code","withdrawn"}
     if set(data)-allowed: raise HTTPException(422,"Unknown participant fields")
     current=ensure_access(user,pid,True); updates=[]; vals=[]
     if expected_updated_at is not None and not correction_reason.strip(): raise HTTPException(422,"A correction reason is required")
@@ -317,12 +368,32 @@ def update_participant(pid:int,data:dict,request:Request,user=Depends(check_csrf
         if key in data and not isinstance(data[key],dict): raise HTTPException(422,f"{key} must be an object")
     if "hospital_code" in data and user["role"] not in ("Super Admin","Principal Investigator","Research Coordinator"):
         raise HTTPException(403,"Hospital code access is restricted")
+    audit_details = {"reason": correction_reason.strip()}
+    if "study_id" in data:
+        data["study_id"] = study_code(data["study_id"])
+        if data["study_id"] != current["study_id"]:
+            if expected_updated_at is None or not correction_reason.strip():
+                raise HTTPException(422, "Reopen the record and give a reason for changing its study ID.")
+            audit_details.update(previous_study_id=current["study_id"], new_study_id=data["study_id"])
+    groups = {}
+    for key in ("demographics", "obstetric", "clinical"):
+        old = json.loads(current[key + "_json"] or "{}")
+        if key in data:
+            data[key] = preserve_retired(data[key], old)
+        groups[key] = data.get(key, old)
     proposed_screen=data.get("screening_status",current["screening_status"])
     proposed_consent=data.get("consent_status",current["consent_status"])
     if proposed_screen not in ("Pending","Eligible","Not eligible","Screening failure"):
         raise HTTPException(422,"Invalid screening status")
     if proposed_consent not in ("Pending","Obtained","Refused","Withdrawn"):
         raise HTTPException(422,"Invalid consent status")
+    if "withdrawn" in data and type(data["withdrawn"]) is not bool:
+        raise HTTPException(422, "Invalid withdrawal flag")
+    if proposed_consent=="Withdrawn" and not data.get("withdrawn"):
+        raise HTTPException(422, "Use Record withdrawal on the participant overview to confirm withdrawal.")
+    issues = []
+    if not data.get("withdrawn") or set(data) - {"withdrawn", "consent_status"}:
+        issues = check_participant(data.get("age", current["age"]), groups["demographics"], groups["obstetric"], groups["clinical"], proposed_consent)
     if proposed_screen=="Eligible" and not bool(data.get("withdrawn", current["withdrawn"])):
         if proposed_consent!="Obtained": raise HTTPException(422,"Eligible participant cannot be enrolled without verified consent")
         clinical=data.get("clinical",json.loads(current["clinical_json"] or "{}"))
@@ -331,7 +402,9 @@ def update_participant(pid:int,data:dict,request:Request,user=Depends(check_csrf
         exclusions=("iv_im_iron_or_transfusion","preexisting_gi_disorder","other_anemia_cause","unable_to_complete_questionnaire","refused_consent")
         if any(checklist.get(k) is not True for k in required) or any(checklist.get(k) is True for k in exclusions): raise HTTPException(422,"Eligibility checklist is not satisfied")
     for key,val in data.items():
-        if key=="age":
+        if key=="study_id":
+            updates.append("study_id=?"); vals.append(val)
+        elif key=="age":
             if not isinstance(val,int) or val<18: raise HTTPException(422,"Age must be 18 years or above")
             updates.append("age=?"); vals.append(val)
         elif key=="trimester":
@@ -345,11 +418,12 @@ def update_participant(pid:int,data:dict,request:Request,user=Depends(check_csrf
     if "write" not in ROLE_PERMS[user["role"]]: raise HTTPException(403,"Read-only role")
     if not updates: raise HTTPException(422,"No updates provided")
     updates.append("updated_at=?"); vals.extend([datetime.now(timezone.utc).isoformat(timespec="microseconds"),pid,current["updated_at"]])
-    with connect() as con:
+    with participant_transaction() as con:
         result=con.execute("UPDATE participants SET "+", ".join(updates)+" WHERE id=? AND archived=0 AND withdrawn=0 AND updated_at=?",vals)
         if result.rowcount!=1: raise HTTPException(409,"Participant changed or was removed. Reopen and try again.")
-        _audit_in_transaction(con,user["id"],"PARTICIPANT_UPDATED","participant",pid,{"changed_fields":list(data.keys()),"reason":correction_reason.strip()},request.client.host if request.client else "")
-    return {"ok":True}
+        _audit_in_transaction(con,user["id"],"PARTICIPANT_UPDATED","participant",pid,{"changed_fields":list(data.keys()), **audit_details},request.client.host if request.client else "")
+        raised = raise_queries(con, pid, issues, user)
+    return {"ok":True, "study_id":data.get("study_id", current["study_id"]), "auto_queries":raised}
 
 def _set_archived(pid:int, data:ArchiveIn, archived:bool, request:Request, user):
     if "archive_participants" not in ROLE_PERMS[user["role"]]:
@@ -382,12 +456,16 @@ def list_visits(user=Depends(require_user)):
 @app.post("/api/participants/{pid}/visits")
 def add_visit(pid:int,data:VisitIn,request:Request,user=Depends(check_csrf)):
     if "write" not in ROLE_PERMS[user["role"]]: raise HTTPException(403,"Read-only role")
-    ensure_access(user,pid,True); validate_date(data.visit_date)
-    if data.medication_start_date: validate_date(data.medication_start_date)
+    ensure_access(user,pid,True); check_visit(data)
     with connect() as con:
+        duplicate = con.execute("SELECT id FROM visits WHERE participant_id=? AND visit_date=? AND LOWER(visit_name)=LOWER(?)",
+                                (pid,data.visit_date,data.visit_name.strip())).fetchone()
         cur=con.execute("INSERT INTO visits(participant_id,visit_name,visit_date,gestational_weeks,weight_kg,height_cm,hb,ferritin,iron_formulation,elemental_iron_mg,frequency,medication_start_date,tibc,concomitant_meds,notes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(pid,data.visit_name,data.visit_date,data.gestational_weeks,data.weight_kg,data.height_cm,data.hb,data.ferritin,data.iron_formulation,data.elemental_iron_mg,data.frequency,data.medication_start_date,data.tibc,data.concomitant_meds,data.notes,user["id"],now_iso()))
-    audit(user["id"],"VISIT_CREATED","visit",cur.lastrowid,{"participant_id":pid},request.client.host if request.client else "")
-    return {"id":cur.lastrowid,"ok":True}
+        _audit_in_transaction(con,user["id"],"VISIT_CREATED","visit",cur.lastrowid,{"participant_id":pid},request.client.host if request.client else "")
+        issues = [f"Possible duplicate visit entry on {data.visit_date}. Check records #{duplicate['id']} and #{cur.lastrowid}."] if duplicate else []
+        raised = raise_queries(con, pid, issues, user)
+    return {"id":cur.lastrowid,"ok":True,"auto_queries":raised}
+
 
 @app.post("/api/participants/{pid}/symptoms")
 def add_symptom(pid:int,data:SymptomIn,request:Request,user=Depends(check_csrf)):
@@ -395,9 +473,14 @@ def add_symptom(pid:int,data:SymptomIn,request:Request,user=Depends(check_csrf))
     ensure_access(user,pid,True); validate_date(data.entry_date)
     if data.symptom not in SYMPTOMS: raise HTTPException(422,"Unknown protocol symptom")
     with connect() as con:
+        duplicate = con.execute("SELECT id FROM symptom_entries WHERE participant_id=? AND entry_date=? AND LOWER(symptom)=LOWER(?)",
+                                (pid,data.entry_date,data.symptom.strip())).fetchone()
         cur=con.execute("INSERT INTO symptom_entries(participant_id,entry_date,symptom,severity,onset,frequency,duration,relation_to_dose,notes,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",(pid,data.entry_date,data.symptom,data.severity,data.onset,data.frequency,data.duration,data.relation_to_dose,data.notes,user["id"],now_iso()))
-    audit(user["id"],"SYMPTOM_CREATED","symptom",cur.lastrowid,{"participant_id":pid,"symptom":data.symptom},request.client.host if request.client else "")
-    return {"id":cur.lastrowid,"ok":True}
+        _audit_in_transaction(con,user["id"],"SYMPTOM_CREATED","symptom",cur.lastrowid,{"participant_id":pid,"symptom":data.symptom},request.client.host if request.client else "")
+        issues = [f"Possible duplicate symptom entry on {data.entry_date}. Check records #{duplicate['id']} and #{cur.lastrowid}."] if duplicate else []
+        raised = raise_queries(con, pid, issues, user)
+    return {"id":cur.lastrowid,"ok":True,"auto_queries":raised}
+
 
 @app.post("/api/assessments/oisem")
 def save_oisem(data:OisemIn,request:Request,user=Depends(check_csrf)):
@@ -442,33 +525,18 @@ def save_drp(data:DrpIn,request:Request,user=Depends(check_csrf)):
 
 @app.get("/api/dashboard")
 def dashboard(user=Depends(require_user)):
-    if user["role"]=="Statistician": pass
     with connect() as con:
-        counts=con.execute("""SELECT COUNT(*) AS total,
-            COUNT(CASE WHEN screening_status='Eligible' THEN 1 END) AS eligible,
-            COUNT(CASE WHEN screening_status='Pending' THEN 1 END) AS pending,
-            COUNT(CASE WHEN consent_status='Obtained' THEN 1 END) AS consent
-            FROM participants WHERE archived=0 AND withdrawn=0""").fetchone()
-        total,eligible,pending,consent=(counts[k] for k in ("total","eligible","pending","consent"))
-        visit_count=con.execute("SELECT COUNT(*) n FROM visits WHERE participant_id IN (SELECT id FROM participants WHERE archived=0)").fetchone()["n"]
-        symptom_total=con.execute("SELECT COUNT(*) n FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0").fetchone()["n"]
-        completed=con.execute("SELECT COUNT(*) n FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0)").fetchone()["n"]
-        bysym=con.execute("SELECT symptom,COUNT(*) count FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0 GROUP BY symptom ORDER BY count DESC").fetchall()
-        trim=con.execute("SELECT trimester,COUNT(*) count FROM participants WHERE archived=0 AND withdrawn=0 GROUP BY trimester").fetchall()
-        recent=con.execute("SELECT a.*,u.full_name,p.study_id FROM audit_log a LEFT JOIN users u ON u.id=a.user_id LEFT JOIN participants p ON CAST(p.id AS TEXT)=a.entity_id ORDER BY a.id DESC LIMIT 8").fetchall()
-        target_row=con.execute("SELECT value FROM app_settings WHERE key='sample_size_target'").fetchone()
-    target=int(target_row["value"]) if target_row and str(target_row["value"]).isdigit() and int(target_row["value"])>0 else 96
-    return {"target":target,"participants":total,"eligible":eligible,"pending_screening":pending,"consented":consent,"visits":visit_count,"symptom_reports":symptom_total,"assessments":completed,"enrollment_percent":round(total/target*100,1),"symptom_distribution":[dict(x) for x in bysym],"trimester_distribution":[dict(x) for x in trim],"recent_activity":[dict(x) for x in recent]}
+        return summarize(load_dashboard(con), target_size(con), SYMPTOMS, DRP_OPTIONS["problem"])
 
 @app.get("/api/analytics")
 def analytics(user=Depends(require_user)):
     with connect() as con:
-        count=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0").fetchone()["n"]
-        symptom=con.execute("SELECT symptom,COUNT(*) n,AVG(severity) avg_severity FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND severity>0 GROUP BY symptom").fetchall()
-        assessments=con.execute("SELECT assessment_type,category,COUNT(*) n FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) GROUP BY assessment_type,category ORDER BY assessment_type,category").fetchall()
-        trimester=con.execute("SELECT trimester,COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0 GROUP BY trimester").fetchall()
-        hbs=[r["hb"] for r in con.execute("SELECT hb FROM visits WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND hb IS NOT NULL").fetchall()]
-        oisem=[r["total_score"] for r in con.execute("SELECT total_score FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0) AND assessment_type='OISEM-P'").fetchall()]
+        count=con.execute("SELECT COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0 AND consent_status!='Withdrawn'").fetchone()["n"]
+        symptom=con.execute("SELECT symptom,COUNT(*) n,AVG(severity) avg_severity FROM symptom_entries WHERE participant_id IN (SELECT id FROM participants WHERE archived=0 AND withdrawn=0 AND consent_status!='Withdrawn') AND severity>0 GROUP BY symptom").fetchall()
+        assessments=con.execute("SELECT assessment_type,category,COUNT(*) n FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0 AND withdrawn=0 AND consent_status!='Withdrawn') GROUP BY assessment_type,category ORDER BY assessment_type,category").fetchall()
+        trimester=con.execute("SELECT trimester,COUNT(*) n FROM participants WHERE archived=0 AND withdrawn=0 AND consent_status!='Withdrawn' GROUP BY trimester").fetchall()
+        hbs=[r["hb"] for r in con.execute("SELECT hb FROM visits WHERE participant_id IN (SELECT id FROM participants WHERE archived=0 AND withdrawn=0 AND consent_status!='Withdrawn') AND hb IS NOT NULL").fetchall()]
+        oisem=[r["total_score"] for r in con.execute("SELECT total_score FROM assessments WHERE participant_id IN (SELECT id FROM participants WHERE archived=0 AND withdrawn=0 AND consent_status!='Withdrawn') AND assessment_type='OISEM-P'").fetchall()]
     def stats(vals):
         vals=sorted(float(x) for x in vals if x is not None)
         if not vals:return {"n":0,"mean":None,"median":None,"min":None,"max":None}
@@ -517,7 +585,6 @@ ANNEXURE_C_LABELS = {
     "crf_ds1": "Inappropriate drug choice / formulation", "crf_ds2": "Ineffective iron preparation",
     "crf_ds3": "Untreated indication / unnecessary drug therapy", "crf_dose1": "Subtherapeutic dose",
     "crf_dose2": "Supratherapeutic / excessive dose", "crf_dose3": "Inappropriate dosing frequency / interval",
-    "crf_ad1": "Non-compliance due to GI intolerance", "crf_ad2": "Forgotten doses / improper administration timing",
     "crf_ad3": "Treatment duration too short or extended", "crf_ot1": "Drug-drug or drug-food interaction",
     "crf_ot2": "Lack of awareness / anxiety regarding harmless side effects",
 }
@@ -615,7 +682,7 @@ def _deid_participant_base(p: dict[str, Any]) -> dict[str, Any]:
         "Participant created at": p.get("created_at"), "Last updated at": p.get("updated_at"),
     }
     for group_name, obj in (("Demographics", demo), ("Obstetric", obst), ("Clinical", clin)):
-        for key, value in _flat_dict(obj).items():
+        for key, value in _flat_dict(visible_fields(obj)).items():
             col = f"{group_name} / {_participant_field_label(group_name, key)}"
             base[col] = _clean_export_value(value)
     return base
@@ -631,7 +698,8 @@ def _fetch_export_data():
         documents = [dict(r) for r in con.execute("SELECT d.*,p.study_id FROM participant_documents d JOIN participants p ON p.id=d.participant_id WHERE p.archived=0 ORDER BY p.id,d.id").fetchall()]
         audit_rows = [dict(r) for r in con.execute("SELECT a.*,u.username,u.role FROM audit_log a LEFT JOIN users u ON u.id=a.user_id ORDER BY a.id").fetchall()]
         participant_refs = [dict(r) for r in con.execute("SELECT id,study_id FROM participants").fetchall()]
-    return participants, visits, symptoms, assessments, drps, queries, documents, audit_rows, participant_refs
+        target = target_size(con)
+    return participants, visits, symptoms, assessments, drps, queries, documents, audit_rows, participant_refs, target
 
 def _participant_lookup(participants):
     return {p["id"]: p for p in participants}
@@ -642,7 +710,7 @@ def _bool_label(value):
     return ""
 
 def _build_export_sheets(data):
-    participants, visits, symptoms, assessments, drps, queries, documents, audit_rows, participant_refs = data
+    participants, visits, symptoms, assessments, drps, queries, documents, audit_rows, participant_refs, target = data
     pmap = _participant_lookup(participant_refs)
     master = [_deid_participant_base(p) for p in participants]
 
@@ -657,13 +725,14 @@ def _build_export_sheets(data):
         obstetric_rows.append({"Study ID":p.get("study_id"),"Gravida":obst.get("gravida"),"Para":obst.get("para"),"Abortions":obst.get("abortions"),"Gestational age (weeks)":obst.get("gestational_weeks"),"Trimester":p.get("trimester")})
         lab_rows.append({"Study ID":p.get("study_id"),"Baseline hemoglobin (g/dL)":clin.get("baseline_hb"),"Baseline serum ferritin":clin.get("baseline_ferritin"),"Baseline TIBC":clin.get("baseline_tibc")})
         medication_rows.append({"Study ID":p.get("study_id"),"Oral iron prescribed / formulation":clin.get("oral_iron"),"Dose & frequency (as entered)":clin.get("dose_frequency"),"Date of initiation":clin.get("initiation_date"),"Concomitant medications":clin.get("concomitant_medications")})
-        crf_drp_rows.append({"Study ID":p.get("study_id"),**{ANNEXURE_C_LABELS.get(k,k):_bool_label(v) for k,v in cdrp.items()},"Medical history":clin.get("medical_history"),"Research notes":clin.get("notes")})
+        crf_drp_rows.append({"Study ID":p.get("study_id"),**{ANNEXURE_C_LABELS.get(k,k):_bool_label(v) for k,v in visible_fields(cdrp).items()},"Medical history":clin.get("medical_history"),"Research notes":clin.get("notes")})
 
     visit_rows = [{"Study ID":r.get("study_id"),"Visit record ID":r.get("id"),"Visit name":r.get("visit_name"),"Visit date":r.get("visit_date"),"Gestational age (weeks)":r.get("gestational_weeks"),"Weight (kg)":r.get("weight_kg"),"Height (cm)":r.get("height_cm"),"Hemoglobin (g/dL)":r.get("hb"),"Ferritin":r.get("ferritin"),"TIBC":r.get("tibc"),"Iron formulation":r.get("iron_formulation"),"Elemental iron (mg)":r.get("elemental_iron_mg"),"Frequency":r.get("frequency"),"Medication start date":r.get("medication_start_date"),"Concomitant medications":r.get("concomitant_meds"),"Notes":r.get("notes"),"Created at":r.get("created_at")} for r in visits]
     symptom_rows = [{"Study ID":r.get("study_id"),"Symptom entry ID":r.get("id"),"Entry date":r.get("entry_date"),"Symptom":r.get("symptom"),"Severity (0–3)":r.get("severity"),"Onset":r.get("onset"),"Frequency":r.get("frequency"),"Duration":r.get("duration"),"Relation to dose":r.get("relation_to_dose"),"Notes":r.get("notes"),"Created at":r.get("created_at")} for r in symptoms]
 
     oisem_rows, naranjo_rows, hartwig_rows, other_assessment_rows = [], [], [], []
     for r in assessments:
+        if r["assessment_type"].lower() in ("adherence","mars-5","mars5"): continue
         try:
             responses = json.loads(r.get("responses_json") or "{}")
         except Exception:
@@ -697,6 +766,7 @@ def _build_export_sheets(data):
 
     drp_rows = []
     for r in drps:
+        if r["problem_code"] == "P4": continue
         drp_rows.append({"Study ID":r.get("study_id"),"DRP record ID":r.get("id"),"Assessment date":r.get("assessment_date"),
             "Problem code":r.get("problem_code"),"Problem description":DRP_OPTIONS["problem"].get(r.get("problem_code")),
             "Cause code":r.get("cause_code"),"Cause description":DRP_OPTIONS["cause"].get(r.get("cause_code")),
@@ -729,7 +799,7 @@ def _build_export_sheets(data):
 
     # Add a field inventory from every flattened participant JSON column.
     dictionary = [
-        ("Study ID","Unique sequential research identifier; no direct patient identifier exported."),
+        ("Study ID","Unique research code. Corrections are recorded in the audit trail."),
         ("Age (years)","Age stored in the participant record."),
         ("Trimester","Protocol trimester value recorded for the participant."),
         ("Consent status","Consent status stored in the participant record; document verification remains a study-team responsibility."),
@@ -739,11 +809,10 @@ def _build_export_sheets(data):
         ("Naranjo","Ten protocol questions; item answer and derived score exported separately, with standard category."),
         ("Hartwig & Siegel","Levels 1, 2, 3, 4a, 4b, 5, 6, 7; Mild 1–2, Moderate 3–4b, Severe 5–7."),
         ("Annexure C DRP checklist","Original clinical proforma checkboxes exported as individual Yes/No fields."),
-        ("Annexure D DRP","Problem P1–P4; Causes C1–C3; Interventions I1–I3; Acceptance A1–A3; Status S1–S4."),
+        ("Annexure D DRP","Problem P1–P3; Causes C1–C3; Interventions I1–I3; Acceptance A1–A3; Status S1–S4."),
         ("Blank values","Not recorded / not available; blanks are not replaced with zero."),
         ("De-identification","Direct identifiers, hospital code, direct contact details, dates of birth and original uploaded document names are omitted."),
         ("Free-text fields","Clinical notes and query text are preserved as entered; review free-text for accidental identifiers before external sharing."),
-        ("MARS-5","Scoring disabled pending PI approval of complete questionnaire and scoring instructions."),
         ("Follow-up schedule","No fixed interval invented; visit dates exported as recorded."),
         ("OISEM-P cutoffs","No total-score severity interpretation configured because no approved cutoffs were supplied."),
     ]
@@ -768,7 +837,7 @@ def _build_export_sheets(data):
         {"Metric":"Annexure D DRP records","Value":len(drp_rows)}, {"Metric":"Participant documents (index only)","Value":len(document_rows)},
         {"Metric":"Data queries","Value":len(query_rows)}, {"Metric":"Audit events","Value":len(audit_export_rows)},
         {"Metric":"Export generated","Value":now_iso()},
-        {"Metric":"Study target (provisional)","Value":"96 - pending PI reconciliation with protocol calculation"},
+        {"Metric":"Study target","Value":target},
     ]
     return {
         "Export Summary":summary, "Master Clinical Proforma":master, "Screening & Consent":screening_rows,
@@ -827,6 +896,8 @@ def _write_excel_sheet(ws, rows, headers=None):
         max_len=max((len(str(c.value if c.value is not None else "")) for c in list(col_cells)[:100]),default=10)
         ws.column_dimensions[col_letter].width=min(42,max(13,max_len+2))
         for c in list(col_cells)[1:]:
+            if c.data_type == "f":  # User-entered notes are always literal text.
+                c.data_type = "s"
             c.alignment=Alignment(vertical="top",wrap_text=True)
     ws.sheet_view.showGridLines=False
     ws.sheet_properties.pageSetUpPr.fitToPage=True
@@ -848,8 +919,11 @@ def export_csv_bundle(user=Depends(require_perm("export"))):
 @app.get("/api/export.xlsx")
 def export_xlsx(user=Depends(require_perm("export"))):
     audit(user["id"],"DATA_EXPORTED","export","xlsx",{"deidentified":True})
-    sheets=_build_export_sheets(_fetch_export_data())
+    records = _fetch_export_data()
+    sheets = _build_export_sheets(records)
     book=Workbook(); book.remove(book.active)
+    target = records[-1]
+    add_dashboard(book, summarize(records, target, SYMPTOMS, DRP_OPTIONS["problem"]))
     for name, rows in sheets.items():
         ws=book.create_sheet(title=name[:31])
         _write_excel_sheet(ws, rows)
@@ -878,7 +952,7 @@ def report_pdf(user=Depends(require_perm("export"))):
     story.append(Paragraph("Assessment categories",styles["Heading2"]))
     at=[["Assessment","Category","Records"]]+[[str(r["assessment_type"]),str(r["category"] or "Not classified"),str(r["n"])] for r in assessment]
     t=Table(at,colWidths=[190,210,70]);t.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#DDEFEA")),("GRID",(0,0),(-1,-1),.4,colors.lightgrey),("PADDING",(0,0),(-1,-1),6)]));story.append(t);story.append(Spacer(1,12))
-    story.append(Paragraph("This report is generated from the records saved in this local EDC database. It is descriptive and is not a substitute for a validated statistical analysis. MARS-5 scoring, OISEM-P total-score cutoffs and follow-up schedule remain pending PI confirmation.",styles["Italic"]))
+    story.append(Paragraph("This report is generated from the records saved in this local EDC database. It is descriptive and is not a substitute for a validated statistical analysis. OISEM-P total-score cutoffs and follow-up schedule remain pending PI confirmation.",styles["Italic"]))
     doc.build(story); output.seek(0)
     audit(user["id"],"REPORT_EXPORTED","report","pdf")
     return StreamingResponse(output,media_type="application/pdf",headers={"Content-Disposition":"attachment; filename=ida-study-summary.pdf"})
@@ -911,7 +985,7 @@ def report_docx(user=Depends(require_perm("export"))):
     for r in assessment:
         cells=table.add_row().cells
         for c,v in zip(cells,[r["assessment_type"],r["category"] or "Not classified",str(r["n"])]):c.text=str(v)
-    doc.add_paragraph("This report contains descriptive summaries from the saved local database. Inferential analysis is not included. MARS-5 scoring, OISEM-P total-score cutoffs and follow-up schedule remain pending PI confirmation.")
+    doc.add_paragraph("This report contains descriptive summaries from the saved local database. Inferential analysis is not included. OISEM-P total-score cutoffs and follow-up schedule remain pending PI confirmation.")
     out=io.BytesIO();doc.save(out);out.seek(0);audit(user["id"],"REPORT_EXPORTED","report","docx")
     return StreamingResponse(out,media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",headers={"Content-Disposition":"attachment; filename=ida-study-summary.docx"})
 
@@ -927,14 +1001,17 @@ def backup(user=Depends(require_perm("backup"))):
 @app.get("/api/settings")
 def get_settings(user=Depends(require_user)):
     with connect() as con: rows=con.execute("SELECT key,value FROM app_settings").fetchall()
-    defaults={"sample_size_target":"96","study_site":"Maa Hospital, Kalol, Gujarat, India","followup_schedule":"Pending PI confirmation","mars5_scoring":"Pending PI confirmation","oisem_cutoffs":"No approved total-score severity cutoffs configured"}
+    defaults={"sample_size_target":"96","study_site":"Maa Hospital, Kalol, Gujarat, India","followup_schedule":"Pending PI confirmation","oisem_cutoffs":"No approved total-score severity cutoffs configured"}
     defaults.update({r["key"]:r["value"] for r in rows})
+    defaults.pop("mars5_scoring", None)
     return defaults
 @app.put("/api/settings")
 def save_settings(request:Request,data:dict,user=Depends(check_csrf)):
     if "manage_settings" not in ROLE_PERMS[user["role"]]: raise HTTPException(403,"Administrator permission required")
-    allowed={"study_title","study_site","sample_size_target","followup_schedule","mars5_scoring","oisem_cutoffs"}
+    allowed={"study_title","study_site","sample_size_target","followup_schedule","oisem_cutoffs"}
     if set(data)-allowed: raise HTTPException(422,"Unsupported setting")
+    if "sample_size_target" in data and not re.fullmatch(r"[1-9][0-9]{0,8}", str(data["sample_size_target"])):
+        raise HTTPException(422, "Target sample size must be a positive whole number up to 9 digits.")
     with connect() as con:
         for k,v in data.items(): con.execute("INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES(?,?,?)",(k,str(v),now_iso()))
     audit(user["id"],"SETTINGS_UPDATED","settings","study",{"keys":list(data.keys())})
@@ -942,7 +1019,7 @@ def save_settings(request:Request,data:dict,user=Depends(check_csrf)):
 
 @app.get("/api/protocol-options")
 def protocol_options(): return {"symptoms":SYMPTOMS,"drp":DRP_OPTIONS,"roles":ROLES,"naranjo_questions":[
-"Are there previous conclusive reports on this reaction?","Did the adverse event appear after the suspected drug was administered?","Did the adverse reaction improve when the drug was discontinued or a specific antagonist was administered?","Did the adverse reaction reappear when the drug was readministered?","Are there alternative causes other than the drug?","Did the reaction reappear when a placebo was given?","Was the drug detected in blood or other fluids in concentrations known to be toxic?","Was the reaction more severe when the dose was increased, or less severe when the dose was decreased?","Did the patient have a similar reaction to the same or similar drugs in any previous exposure?","Was the adverse event confirmed by objective evidence?"],"hartwig_levels":{"1":"No change to therapy","2":"Withhold, discontinue or change oral iron preparation; no additional treatment","3":"Additional treatment without prolonged stay","4a":"Treatment and hospital stay increased by at least one day","4b":"Side effects responsible for hospital admission","5":"Intensive medical care","6":"Permanent harm","7":"Contributed to death"},"marsu":"MARS-5 wording and scoring must be provided/approved by PI before scoring is enabled."}
+"Are there previous conclusive reports on this reaction?","Did the adverse event appear after the suspected drug was administered?","Did the adverse reaction improve when the drug was discontinued or a specific antagonist was administered?","Did the adverse reaction reappear when the drug was readministered?","Are there alternative causes other than the drug?","Did the reaction reappear when a placebo was given?","Was the drug detected in blood or other fluids in concentrations known to be toxic?","Was the reaction more severe when the dose was increased, or less severe when the dose was decreased?","Did the patient have a similar reaction to the same or similar drugs in any previous exposure?","Was the adverse event confirmed by objective evidence?"],"hartwig_levels":{"1":"No change to therapy","2":"Withhold, discontinue or change oral iron preparation; no additional treatment","3":"Additional treatment without prolonged stay","4a":"Treatment and hospital stay increased by at least one day","4b":"Side effects responsible for hospital admission","5":"Intensive medical care","6":"Permanent harm","7":"Contributed to death"}}
 
 @app.post("/api/participants/{pid}/documents")
 async def upload_document(pid:int,request:Request,document_type:str="Other",file:UploadFile=File(...),user=Depends(check_csrf)):
