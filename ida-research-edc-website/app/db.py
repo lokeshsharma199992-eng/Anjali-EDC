@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
  action TEXT NOT NULL, entity TEXT NOT NULL, entity_id TEXT NOT NULL DEFAULT '',
  details_json TEXT NOT NULL DEFAULT '{}', ip_address TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS demo_reset_backups (
+ reset_id TEXT PRIMARY KEY, created_at TEXT NOT NULL, created_by INTEGER REFERENCES users(id),
+ participant_count INTEGER NOT NULL, encrypted_snapshot TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS app_settings (
  key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
 );
@@ -231,6 +235,7 @@ def init_db():
             for statement in _postgres_schema():
                 con.execute(statement)
             con.execute("ALTER TABLE participants ADD COLUMN IF NOT EXISTS archived BIGINT NOT NULL DEFAULT 0")
+            con.execute("ALTER TABLE demo_reset_backups ENABLE ROW LEVEL SECURITY")
     else:
         with connect() as con:
             con.executescript(SCHEMA)

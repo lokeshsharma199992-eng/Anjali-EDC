@@ -18,12 +18,12 @@ from contextlib import contextmanager
 from .quality import check_participant, check_visit, check_date, study_code, visible_fields, preserve_retired
 from .insights import load_dashboard, summarize, target_size
 from .charts import add_dashboard
-from .db import connect, init_db, warm_db, close_db, DatabaseUnavailable, ROOT, INSTANCE
+from .db import DATABASE_URL, connect, init_db, warm_db, close_db, DatabaseUnavailable, ROOT, INSTANCE
 from .security import password_hash, verify_password, token_hash, now_iso, expiry_iso, encrypt_text, decrypt_text, encrypt_bytes, decrypt_bytes
 from .storage import ensure_storage_bucket, upload_encrypted_document, download_encrypted_document
 
 APP_TITLE = "IDA Research EDC"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.3.1"
 DOCS_DIR = Path(os.environ.get("IDA_EDC_DOCS_DIR", INSTANCE / "documents")).expanduser()
 DOCS_DIR.mkdir(parents=True, exist_ok=True)
 ROLES = ["Super Admin", "Principal Investigator", "Research Coordinator", "Data Entry Researcher", "Statistician", "Auditor"]
@@ -65,6 +65,10 @@ class HartwigIn(BaseModel): assessment_date: str; participant_id: int; level: st
 class DrpIn(BaseModel): assessment_date: str; participant_id: int; problem_code: str; cause_code: str; intervention_code: str; acceptance_code: str; status_code: str; notes: str=""
 class QueryIn(BaseModel): participant_id: int|None=None; query_text: str=Field(min_length=3,max_length=2000)
 class QueryUpdate(BaseModel): status: str; response: str=""
+class DemoResetIn(BaseModel):
+    participant_ids: list[int] = Field(min_length=1, max_length=10000)
+    confirmation: str
+
 class ArchiveIn(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
@@ -325,15 +329,22 @@ def create_participant(data:ParticipantIn,request:Request,user=Depends(check_csr
         if any(checklist.get(k) is True for k in exclusions): raise HTTPException(422,"Participant has a protocol exclusion criterion; cannot mark Eligible")
     ts=now_iso(); hospital=encrypt_text(data.hospital_code.strip())
     with participant_transaction() as con:
+        if DATABASE_URL:
+            con.execute("LOCK TABLE participants IN SHARE ROW EXCLUSIVE MODE")
+        else:
+            con.execute("BEGIN IMMEDIATE")
         cur=con.execute("INSERT INTO participants(study_id,age,trimester,screening_status,consent_status,hospital_code_enc,demographics_json,obstetric_json,clinical_json,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                         (requested or "NEW-"+secrets.token_hex(12),data.age,data.trimester,data.screening_status,data.consent_status,hospital,jdump(data.demographics),jdump(data.obstetric),jdump(data.clinical),user["id"],ts,ts))
         pid = cur.lastrowid
         sid = requested
         if not sid:
-            # Manual numbers may have already reserved a future sequence number.
-            number = pid
-            while con.execute("SELECT id FROM participants WHERE study_id=?", (f"IDA-{number:04d}",)).fetchone():
-                number += 1
+            # The visible study sequence is independent of the immutable database ID.
+            # All existing (including archived) study numbers still reserve their codes.
+            existing = [r["study_id"] for r in con.execute("SELECT study_id FROM participants").fetchall()]
+            numbers = [int(code[4:]) for code in existing if re.fullmatch(r"IDA-[0-9]{1,8}", code)]
+            number = max(numbers, default=0) + 1
+            if number > 99999999:
+                raise HTTPException(409, "No automatic study number remains. Contact the administrator.")
             sid = f"IDA-{number:04d}"
             con.execute("UPDATE participants SET study_id=? WHERE id=?", (sid, pid))
         row=con.execute("SELECT * FROM participants WHERE id=?",(pid,)).fetchone()
@@ -446,6 +457,61 @@ def archive_participant(pid:int,data:ArchiveIn,request:Request,user=Depends(chec
 @app.post("/api/participants/{pid}/restore")
 def restore_participant(pid:int,data:ArchiveIn,request:Request,user=Depends(check_csrf)):
     return _set_archived(pid,data,False,request,user)
+
+@app.post("/api/admin/reset-demo")
+def reset_demo(data:DemoResetIn, request:Request, user=Depends(check_csrf)):
+    """Empty an archived, pre-enrollment demo cohort, preserving encrypted recovery data."""
+    if user["role"] != "Super Admin":
+        raise HTTPException(403, "Only a Super Admin can clear archived demo data")
+    if data.confirmation != "CLEAR DEMO DATA":
+        raise HTTPException(422, "Type CLEAR DEMO DATA to confirm")
+    linked = ("visits", "symptom_entries", "assessments", "drps", "participant_documents", "data_queries")
+    reset_id = secrets.token_hex(16)
+    with connect() as con:
+        if DATABASE_URL:
+            con.execute("LOCK TABLE participants, visits, symptom_entries, assessments, drps, participant_documents, data_queries IN SHARE ROW EXCLUSIVE MODE")
+        else:
+            con.execute("BEGIN IMMEDIATE")
+        participants = [dict(r) for r in con.execute("SELECT * FROM participants ORDER BY id").fetchall()]
+        if any(not p["archived"] for p in participants):
+            raise HTTPException(409, "Active participants exist. No records were cleared.")
+        if sorted(set(data.participant_ids)) != [p["id"] for p in participants]:
+            raise HTTPException(409, "The archived cohort changed. Refresh and review the records before clearing.")
+        snapshot = {"participants": participants}
+        for table in linked:
+            snapshot[table] = [dict(r) for r in con.execute(f"SELECT * FROM {table} ORDER BY id").fetchall()]
+        # Documents are already encrypted in private storage. Keep their objects and
+        # preserve their identifying metadata inside the encrypted recovery copy.
+        payload = jdump(snapshot).encode("utf-8")
+        encrypted = encrypt_bytes(payload)
+        con.execute("INSERT INTO demo_reset_backups(reset_id,created_at,created_by,participant_count,encrypted_snapshot) VALUES(?,?,?,?,?)",
+                    (reset_id, now_iso(), user["id"], len(participants), encrypted.decode("ascii")))
+        saved = con.execute("SELECT encrypted_snapshot FROM demo_reset_backups WHERE reset_id=?", (reset_id,)).fetchone()
+        if not saved or decrypt_bytes(saved["encrypted_snapshot"].encode("ascii")) != payload:
+            raise HTTPException(500, "Recovery copy could not be verified. No records were cleared.")
+        for table in linked:
+            con.execute(f"DELETE FROM {table}")
+        con.execute("DELETE FROM participants")
+        # Keep original audit history and never reset internal row IDs.
+        _audit_in_transaction(con, user["id"], "DEMO_DATA_RESET", "study", reset_id,
+                              {"participant_count":len(participants), "next_study_id":"IDA-0001", "encrypted_recovery_copy":True},
+                              request.client.host if request.client else "")
+    return {"ok":True, "cleared":len(participants), "next_study_id":"IDA-0001"}
+
+
+@app.get("/api/admin/reset-demo/{reset_id}/backup")
+def download_demo_backup(reset_id:str, user=Depends(require_perm("backup"))):
+    """Super Admin only. Recovery payload remains encrypted in transit and at rest."""
+    if user["role"] != "Super Admin":
+        raise HTTPException(403, "Only a Super Admin can access the recovery copy")
+    with connect() as con:
+        row = con.execute("SELECT encrypted_snapshot FROM demo_reset_backups WHERE reset_id=?", (reset_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Recovery copy not found")
+    audit(user["id"], "DEMO_BACKUP_EXPORTED", "study", reset_id)
+    return Response(row["encrypted_snapshot"].encode("ascii"), media_type="application/octet-stream",
+                    headers={"Content-Disposition":"attachment; filename=ida-demo-recovery.fernet","Cache-Control":"no-store"})
+
 
 @app.get("/api/visits")
 def list_visits(user=Depends(require_user)):

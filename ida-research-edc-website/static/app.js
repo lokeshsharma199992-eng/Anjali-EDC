@@ -66,7 +66,7 @@ async function participantsPage(){
  const archived=state.participantArchiveView&&has('archive_participants');
  if(archived)state.removedParticipants=await api('/api/participants?archived=true');
  const rows=archived?state.removedParticipants:state.participants;
- const actions=(has('archive_participants')?`<button class="btn" data-action="toggle-removed">${archived?'← Active participants':'Removed participants'}</button>`:'')+(!archived&&has('write')?'<button class="btn primary" data-action="new-participant">＋ Add participant</button>':'');
+ const actions=(archived&&state.user?.role==='Super Admin'&&!state.participants.length&&rows.length?'<button class="btn danger" data-action="reset-demo">Clear demo data</button>':'')+(has('archive_participants')?`<button class="btn" data-action="toggle-removed">${archived?'← Active participants':'Removed participants'}</button>`:'')+(!archived&&has('write')?'<button class="btn primary" data-action="new-participant">＋ Add participant</button>':'');
  return `${pageHead(archived?'Removed participants':'Participants',archived?'Archived records can be restored by authorized study staff.':'Screen, enroll and review study participants.',actions)}<div class="toolbar card"><div class="searchbox">⌕<input id="participant-search" placeholder="Search by study ID, age or trimester"></div><select id="participant-filter" class="input" style="max-width:170px"><option value="">All screening statuses</option><option>Pending</option><option>Eligible</option><option>Not eligible</option><option>Screening failure</option></select><span class="muted small-text" id="participant-count">${rows.length} records</span></div><div class="card table-card"><div class="table-scroll"><table><thead><tr><th>Study ID</th><th>Age</th><th>Trimester</th><th>Screening</th><th>Consent</th><th>Created</th><th>Actions</th></tr></thead><tbody id="participant-rows">${participantRows(rows,archived)}</tbody></table></div></div>`;
 }
 function participantRows(arr,archived=false){
@@ -89,6 +89,10 @@ async function editParticipant(id){
  const flags={inc_ida:se.ida_diagnosed,inc_iron_duration:se.oral_iron_duration_confirmed,inc_pregnant_iron:se.pregnant_receiving_oral_iron,exc_iv:se.iv_im_iron_or_transfusion,exc_gi:se.preexisting_gi_disorder,exc_other_anemia:se.other_anemia_cause,exc_unable:se.unable_to_complete_questionnaire,exc_refused:se.refused_consent,...(c.annexure_c_drp_checklist||{})};
  for(const el of form.elements){if(el.type==='checkbox')el.checked=flags[el.name]===true}
  if(!Object.prototype.hasOwnProperty.call(p,'hospital_code'))form.elements.hospital_code.closest('.field').remove();
+}
+function demoResetModal(){
+ const rows=state.removedParticipants;
+ return `<div class="modal-backdrop" data-close-modal><div class="modal card" role="dialog" aria-modal="true"><div class="modal-head"><h2>Clear archived demo data</h2><button class="icon-btn" data-close-modal>✕</button></div><form id="demo-reset-form"><p>This clears ${rows.length} archived demo participants (${esc(rows.map(p=>p.study_id).join(', '))}) and their visits, diary entries, assessments, document references and data queries. An encrypted recovery copy and audit history will be retained. Login accounts and study settings remain unchanged. The next automatic study ID will be IDA-0001.</p>${field('Type CLEAR DEMO DATA to confirm','confirmation','text','','required autocomplete="off"')}<div class="form-actions"><button type="button" class="btn" data-close-modal>Cancel</button><button type="submit" class="btn danger">Clear demo records</button></div></form></div></div>`;
 }
 function archiveModal(p,restore=false){
  return `<div class="modal-backdrop" data-close-modal><div class="modal card" role="dialog" aria-modal="true"><div class="modal-head"><h2>${restore?'Restore':'Remove'} ${esc(p.study_id)}?</h2><button class="icon-btn" data-close-modal>✕</button></div><form id="archive-form" data-participant-id="${p.id}" data-restore="${restore}"><p>${restore?'The record and its linked study data will return to the participant list and research datasets.':'This record will be hidden from the active participant list, dashboard, reports and research exports. Its linked data and audit history will be retained and can be restored.'}</p><div class="field"><label for="archive-reason">Reason (required; do not include patient identifiers)</label><textarea id="archive-reason" name="reason" required maxlength="500"></textarea></div><div class="form-actions"><button type="button" class="btn" data-close-modal>Cancel</button><button type="submit" class="btn ${restore?'primary':'danger'}">${restore?'Restore participant':'Confirm removal'}</button></div></form></div></div>`;
@@ -158,6 +162,13 @@ async function renderApp(){document.documentElement.className=state.theme;const 
 function showModal(html){$('#modal-root').innerHTML=html;$$('[data-close-modal]').forEach(x=>x.addEventListener('click',e=>{if(e.target===x||x.tagName==='BUTTON'){state.modal=null;state.editingParticipant=null;$('#modal-root').innerHTML=''}}));bindModalForms();}
 function bindModalForms(){
  const modalForm=$('#modal-root form');if(modalForm)bindEntryChecks(modalForm);
+ const reset=$('#demo-reset-form');if(reset){
+  const participant_ids=state.removedParticipants.map(p=>p.id);
+  submitForm('#demo-reset-form',async e=>{
+   const result=await api('/api/admin/reset-demo',{method:'POST',body:{participant_ids,confirmation:formValues(e.currentTarget).confirmation}});
+   state.participantArchiveView=false;await setPage('Participants');toast(result.cleared+' demo participants cleared. Next ID: '+result.next_study_id);
+  });
+ }
  const af=$('#archive-form');if(af)submitForm('#archive-form',async e=>{
   const form=e.currentTarget,id=Number(form.dataset.participantId),restore=form.dataset.restore==='true',v=formValues(form);
   if(!v.reason)throw new Error('Enter a reason first');
@@ -183,6 +194,7 @@ function bindPageEvents(){
  $$('#app [data-nav]').forEach(x=>x.addEventListener('click',()=>setPage(x.dataset.nav)));
  $$('#app [data-action]').forEach(x=>x.addEventListener('click',async()=>{const a=x.dataset.action;try{
   if(a==='new-participant'){state.editingParticipant=null;showModal(newParticipantModal())}
+  if(a==='reset-demo')showModal(demoResetModal());
   if(a==='toggle-removed'){state.participantArchiveView=!state.participantArchiveView;await renderApp()}
   if(a==='add-visit')showModal(newVisitModal());
   if(a==='add-symptom')showModal(newSymptomModal());

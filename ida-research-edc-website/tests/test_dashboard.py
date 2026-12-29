@@ -52,6 +52,45 @@ class StudyDashboardTests(unittest.TestCase):
         self.assertEqual(self.client.post(path+"/archive",json={"reason":"Test"}).status_code,200)
         self.assertEqual(self.client.post("/api/participants",json={"age":21,"trimester":"1st","study_id":"51"}).status_code,409)
 
+    def test_demo_reset_preserves_recovery_and_restarts_study_id(self):
+        c=self.client
+        records=[self.create() for _ in range(6)]
+        ids=[p["id"] for p in records]
+        path=f"/api/participants/{ids[0]}"
+        self.assertEqual(c.post(path+"/visits",json={"visit_name":"Demo","visit_date":"2025-01-01","hb":9}).status_code,200)
+        self.assertEqual(c.post(path+"/symptoms",json={"entry_date":"2025-01-01","symptom":"Nausea","severity":2}).status_code,200)
+        self.assertEqual(c.post("/api/queries",json={"participant_id":ids[0],"query_text":"Demo query"}).status_code,200)
+        body={"participant_ids":ids,"confirmation":"CLEAR DEMO DATA"}
+        endpoint="/api/admin/reset-demo"
+        self.assertEqual(c.post(endpoint,json=body).status_code,409)
+        for pid in ids:
+            self.assertEqual(c.post(f"/api/participants/{pid}/archive",json={"reason":"Synthetic data"}).status_code,200)
+        self.assertEqual(c.post(endpoint,json={**body,"confirmation":"no"}).status_code,422)
+        self.assertEqual(c.post(endpoint,json={**body,"participant_ids":ids[:-1]}).status_code,409)
+        self.assertEqual(len(c.get("/api/participants?archived=true").json()),6)
+        r=c.post(endpoint,json=body)
+        self.assertEqual(r.status_code,200,r.text)
+        self.assertEqual(r.json(),{"ok":True,"cleared":6,"next_study_id":"IDA-0001"})
+        self.assertEqual(c.get("/api/participants?archived=true").json(),[])
+        self.assertEqual(c.get("/api/participants").json(),[])
+        self.assertEqual(c.get("/api/queries").json(),[])
+        self.assertEqual(c.get("/api/dashboard").json()["visits"],0)
+        from app.security import decrypt_bytes
+        with db.connect() as con:
+            saved=con.execute("SELECT * FROM demo_reset_backups").fetchone()
+            snapshot=json.loads(decrypt_bytes(saved["encrypted_snapshot"].encode()))
+            self.assertEqual(len(snapshot["participants"]),6)
+            self.assertEqual(len(snapshot["visits"]),1)
+            self.assertEqual(len(snapshot["symptom_entries"]),1)
+            self.assertEqual(len(snapshot["data_queries"]),1)
+            self.assertEqual(con.execute("SELECT COUNT(*) n FROM users").fetchone()["n"],1)
+            self.assertTrue(con.execute("SELECT id FROM audit_log WHERE action='DEMO_DATA_RESET'").fetchone())
+        self.assertEqual(c.get("/api/settings").json()["sample_size_target"],"96")
+        new=self.create()
+        self.assertEqual(new["study_id"],"IDA-0001")
+        self.assertGreater(new["id"],max(ids))
+        self.assertEqual(self.create()["study_id"],"IDA-0002")
+
     def test_checks_and_query_lifecycle(self):
         c=self.client
         for bad in ({"age":17},{"demographics":{"height_cm":-1}},{"obstetric":{"gravida":1,"para":2}},
